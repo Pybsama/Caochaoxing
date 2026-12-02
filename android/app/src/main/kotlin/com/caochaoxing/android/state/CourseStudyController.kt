@@ -977,9 +977,20 @@ class CourseStudyController(
             return
         }
 
-        val speed = task.allowedMaxRate
+        var activeSpeed = task.allowedMaxRate
         val reportInterval = task.reportTimeInterval.coerceIn(15, 60)
-        var currentPos = max(clipStart, min(task.headOffsetMs / 1000, targetEnd))
+        val headSec = task.headOffsetMs / 1000
+        var currentPos = if (!task.isPassed && headSec > clipStart && headSec < max(clipStart + 1, targetEnd - 3)) {
+            headSec
+        } else {
+            clipStart
+        }
+
+        fun formatLimitReason(res: ChaoxingVideoLogResponse): String = when {
+            res.videoTimeLimit && res.hasJobLimit -> "触发服务端学习时长与任务点上限（videoTimeLimit + hasJobLimit）"
+            res.videoTimeLimit -> "触发服务端学习时长上限（videoTimeLimit）"
+            else -> "触发服务端任务点数量上限（hasJobLimit）"
+        }
 
         upsertWorker(
             gen,
@@ -993,7 +1004,7 @@ class CourseStudyController(
                 duration = targetEnd,
                 confirmedSeconds = currentPos,
                 displaySeconds = currentPos,
-                speedMultiplier = speed,
+                speedMultiplier = activeSpeed,
                 requiresFaceCapture = task.requiresFaceCapture,
                 nextReportCountdownSec = reportInterval,
                 statusText = "发送起播心跳…",
@@ -1035,6 +1046,11 @@ class CourseStudyController(
                         appendLog("视频已通过：${task.name}")
                         return
                     }
+                    if (initRes.videoTimeLimit || initRes.hasJobLimit) {
+                        appendLog("${formatLimitReason(initRes)}，已停止本视频：${task.name}", isError = true)
+                        incrementSkipped(gen)
+                        return
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
@@ -1057,8 +1073,9 @@ class CourseStudyController(
                 }
             }
 
-            // 3. Wall-clock heartbeat loop at legal rate (1x or 2x).
-            var postEndRetries = 0
+            // 3. Wall-clock heartbeat loop at legal rate (1x or 2x), with automatic 1x full replay fallback.
+            var completedPasses = 0
+            val maxPasses = 2
             while (true) {
                 currentCoroutineContext().ensureActive()
                 if (isSkipped(task.id)) {
@@ -1074,13 +1091,9 @@ class CourseStudyController(
                     return
                 }
 
-                val remainingMedia = max(0, targetEnd - currentPos)
-                val stepWall = if (remainingMedia == 0) {
-                    3
-                } else {
-                    val remainingWall = max(1, ceil(remainingMedia / speed).toInt())
-                    min(reportInterval, remainingWall)
-                }
+                val remainingMedia = max(1, targetEnd - currentPos)
+                val remainingWall = max(1, ceil(remainingMedia / activeSpeed).toInt())
+                val stepWall = min(reportInterval, remainingWall)
 
                 // Real 1-second wall-clock ticks for smooth progress UI & immediate cancellation/skip responsiveness.
                 for (waited in 1..stepWall) {
@@ -1091,25 +1104,21 @@ class CourseStudyController(
                         return
                     }
                     dependencies.sleep(1_000L)
-                    val visualPos = min(targetEnd, currentPos + (waited * speed).toInt())
+                    val visualPos = min(targetEnd, currentPos + (waited * activeSpeed).toInt())
                     updateWorker(gen, task.id) { w ->
                         w.copy(
                             displaySeconds = visualPos,
+                            speedMultiplier = activeSpeed,
                             nextReportCountdownSec = max(0, stepWall - waited),
-                            statusText = "任务计时中 (${formatRate(speed)})",
+                            statusText = "任务计时中 (${formatRate(activeSpeed)})",
                         )
                     }
                 }
 
-                val nextPos = if (remainingMedia == 0) {
+                val nextPos = if (stepWall >= remainingWall) {
                     targetEnd
                 } else {
-                    val remainingWall = max(1, ceil(remainingMedia / speed).toInt())
-                    if (stepWall >= remainingWall) {
-                        targetEnd
-                    } else {
-                        min(targetEnd, currentPos + (stepWall * speed).toInt())
-                    }
+                    min(targetEnd, currentPos + (stepWall * activeSpeed).toInt())
                 }
                 val dragEvent = if (nextPos >= targetEnd) {
                     ChaoxingVideoDragEvent.ENDED
@@ -1138,6 +1147,7 @@ class CourseStudyController(
                         w.copy(
                             confirmedSeconds = currentPos,
                             displaySeconds = currentPos,
+                            speedMultiplier = activeSpeed,
                             nextReportCountdownSec = reportInterval,
                             statusText = "已上报 ${formatTime(currentPos)} / ${formatTime(targetEnd)}",
                         )
@@ -1148,12 +1158,63 @@ class CourseStudyController(
                         appendLog("视频任务结束：${task.name}")
                         return
                     }
+                    if (res.videoTimeLimit || res.hasJobLimit) {
+                        appendLog("${formatLimitReason(res)}，已停止本视频：${task.name}", isError = true)
+                        incrementSkipped(gen)
+                        return
+                    }
                     if (currentPos >= targetEnd) {
-                        postEndRetries += 1
-                        if (postEndRetries >= 2) {
-                            appendLog("视频已播至末尾但服务端尚未标记通过：${task.name}", isError = true)
+                        completedPasses += 1
+                        if (completedPasses >= maxPasses) {
+                            val hint = if (task.requiresFaceCapture) {
+                                "（该章节开启了人脸抓拍，需在官方学习通完成人脸验证）"
+                            } else {
+                                "（已含 1x 重头补看，可能存在视频内弹题、防挂机风控或 VPN/网络抖动）"
+                            }
+                            appendLog("视频完整播放 $maxPasses 轮后服务端仍未通过$hint：${task.name}", isError = true)
                             incrementSkipped(gen)
                             return
+                        }
+                        val previousSpeed = activeSpeed
+                        activeSpeed = 1.0
+                        currentPos = clipStart
+                        val rtPct = (task.rt * 100).toInt()
+                        if (previousSpeed > 1.0) {
+                            appendLog("「${task.name}」首轮(${formatRate(previousSpeed)})到片尾未通过（可能不支持倍速或有效时长未达 $rtPct%），已自动降为 1x 重头补看…")
+                        } else {
+                            appendLog("「${task.name}」第 $completedPasses 轮到片尾有效时长未达 $rtPct%，已自动从头补看…")
+                        }
+                        updateWorker(gen, task.id) { w ->
+                            w.copy(
+                                confirmedSeconds = currentPos,
+                                displaySeconds = currentPos,
+                                speedMultiplier = activeSpeed,
+                                nextReportCountdownSec = reportInterval,
+                                statusText = "未达标，降为 1x 从头补看…",
+                            )
+                        }
+                        try {
+                            val replayRes = dependencies.sendVideoLog(
+                                client = client,
+                                task = task,
+                                playingTimeSec = currentPos,
+                                event = ChaoxingVideoDragEvent.PLAY,
+                            )
+                            if (replayRes.isPassed) {
+                                markVideoPassed(queued.course.id, queued.chapterKey, queued.chapter.id, task.id, targetEnd)
+                                incrementCompletedVideos(gen)
+                                appendLog("视频任务结束：${task.name}")
+                                return
+                            }
+                            if (replayRes.videoTimeLimit || replayRes.hasJobLimit) {
+                                appendLog("${formatLimitReason(replayRes)}，已停止本视频：${task.name}", isError = true)
+                                incrementSkipped(gen)
+                                return
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            // Continue replay pass; subsequent periodic heartbeats handle retry/backoff.
                         }
                     }
                 } catch (e: CancellationException) {

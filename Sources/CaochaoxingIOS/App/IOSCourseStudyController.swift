@@ -148,7 +148,7 @@ public struct IOSBatchWatchWorker: Identifiable, Sendable, Equatable {
     public var duration: Int
     public var confirmedSeconds: Int
     public var displaySeconds: Int
-    public let speedMultiplier: Double
+    public var speedMultiplier: Double
     public let requiresFaceCapture: Bool
     public var nextReportCountdownSec: Int
     public var statusText: String
@@ -939,7 +939,7 @@ public final class IOSCourseStudyController {
         let headSec = video.headOffsetMs / 1000
         var reportedSec = (!video.isPassed && headSec > clipStart && headSec < max(clipStart + 1, clipEnd - 3)) ? headSec : clipStart
         let intervalSec = min(60, max(15, video.reportTimeInterval))
-        let legalRate = video.allowedMaxRate
+        var legalRate = video.allowedMaxRate
         var completedPasses = 0
         let maxPasses = 2
         var consecutiveErrors = 0
@@ -975,6 +975,9 @@ public final class IOSCourseStudyController {
         do {
             let startRes = try await dependencies.sendVideoLog(client, video, reportedSec, .play)
             if startRes.isPassed { return .passed }
+            if startRes.videoTimeLimit || startRes.hasJobLimit {
+                return .failed(startRes.videoTimeLimit ? "触发服务端学习时长上限（videoTimeLimit）" : "触发服务端任务点上限（hasJobLimit）")
+            }
         } catch is CancellationError {
             return .skipped
         } catch ChaoxingError.networkError(let code, let msg) where code == 403 {
@@ -1031,14 +1034,30 @@ public final class IOSCourseStudyController {
                 }
                 if res.isPassed { return .passed }
                 if res.videoTimeLimit || res.hasJobLimit {
-                    return .failed("触发服务端学习时长或任务点上限")
+                    return .failed(res.videoTimeLimit ? "触发服务端学习时长上限（videoTimeLimit）" : "触发服务端任务点上限（hasJobLimit）")
                 }
                 if isAtEnd {
                     completedPasses += 1
                     if completedPasses >= maxPasses {
-                        return .failed("已完整播放 \(maxPasses) 遍但服务端尚未标记通过")
+                        let hint = video.requiresFaceCapture
+                            ? "（该章节开启了人脸抓拍，需在官方学习通完成验证）"
+                            : "（已含 1x 重头补看，可能存在视频内弹题或网络/VPN 波动）"
+                        return .failed("已完整播放 \(maxPasses) 遍但服务端尚未标记通过\(hint)")
                     }
+                    let prevRate = legalRate
+                    legalRate = 1.0
                     reportedSec = clipStart
+                    if prevRate > 1.0 {
+                        appendLog("[\(video.name)] 首轮(\(Self.formatRate(prevRate)))到片尾未通过，已自动降为 1x 从头补看…")
+                    } else {
+                        appendLog("[\(video.name)] 第 \(completedPasses) 轮到片尾有效时长未达标，已自动从头补看…")
+                    }
+                    updateWorker(id: video.id) { w in
+                        w.speedMultiplier = legalRate
+                        w.confirmedSeconds = reportedSec
+                        w.displaySeconds = reportedSec
+                        w.statusText = "未达标，降为 1x 从头补看…"
+                    }
                     _ = try? await dependencies.sendVideoLog(client, video, reportedSec, .play)
                 }
             } catch is CancellationError {

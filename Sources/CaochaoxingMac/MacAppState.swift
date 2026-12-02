@@ -2517,7 +2517,7 @@ public final class MacAppState {
 
         var reportedSec = initialReportPosition(for: video)
         let intervalSec = max(15, video.reportTimeInterval)
-        let legalRate = video.allowedMaxRate
+        var legalRate = video.allowedMaxRate
         var completedPasses = 0
         let maxPasses = 2
         var consecutiveErrors = 0
@@ -2542,6 +2542,10 @@ public final class MacAppState {
             )
             appendLog("[\(video.name)] play(3) @ \(reportedSec)s -> isPassed=\(startRes.isPassed)")
             if startRes.isPassed { return .passed }
+            if startRes.videoTimeLimit || startRes.hasJobLimit {
+                appendLog("[\(video.name)] 触发服务端时长或任务点限制", isError: true)
+                return .rateLimited(restSeconds: 300)
+            }
         } catch is CancellationError {
             return .skipped
         } catch ChaoxingError.networkError(let code, let msg) where code == 403 {
@@ -2607,11 +2611,20 @@ public final class MacAppState {
                 if reportedSec >= clipEnd {
                     completedPasses += 1
                     if completedPasses >= maxPasses {
-                        return .failed("完整播放 \(maxPasses) 轮后服务端仍未通过（可能需人脸认证或章节测验）")
+                        let hint = video.requiresFaceCapture
+                            ? "（该章节开启了人脸抓拍，需在官方学习通完成验证）"
+                            : "（已含 1x 重头补看，可能存在视频内弹题或风控拦截）"
+                        return .failed("完整播放 \(maxPasses) 轮后服务端仍未通过\(hint)")
                     }
+                    let prevRate = legalRate
+                    legalRate = 1.0
                     reportedSec = clipStart
                     onLoopRestart(clipStart)
-                    appendLog("[\(video.name)] 第 \(completedPasses) 轮到片尾但有效时长未达 rt=\(Int(video.rt * 100))%，自动重头续播...")
+                    if prevRate > 1.0 {
+                        appendLog("[\(video.name)] 首轮(\(Int(prevRate))x)到片尾未通过，已自动降为 1x 从头补看...")
+                    } else {
+                        appendLog("[\(video.name)] 第 \(completedPasses) 轮到片尾但有效时长未达 rt=\(Int(video.rt * 100))%，自动重头续播...")
+                    }
                     _ = try? await ChaoxingCourseStudyService.sendVideoLog(
                         client: client,
                         task: video,

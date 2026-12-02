@@ -408,4 +408,67 @@ class WindowsCourseStudyControllerTest {
         testScheduler.advanceUntilIdle()
         assertEquals(listOf(c1.courseId, c2.courseId), scannedCourseIds.distinct())
     }
+
+    @Test
+    fun `tail offset starts at zero, unpassed 2x pass replays at 1x, and videoTimeLimit stops immediately`() = runTest {
+        val course = sampleCourse()
+        val ch1 = ChaoxingChapterNode("ch-t1", "视频1", "", course.courseId, course.classId, pendingJobCount = 1)
+        val ch2 = ChaoxingChapterNode("ch-t2", "视频2", "", course.courseId, course.classId, pendingJobCount = 1)
+        val v1 = ChaoxingVideoTask(
+            courseId = course.courseId, classId = course.classId, chapterId = ch1.id, cpi = 3003L,
+            userid = "u1", jobid = "j-t1", objectId = "o-t1", name = "4.3.mp4", otherInfo = "",
+            dtoken = "d1", duration = 60, attDuration = 60, attDurationEnc = "e", doublespeed = 1,
+            reportTimeInterval = 30, headOffsetMs = 59_000, reportUrl = "https://mooc1.chaoxing.com/log",
+        )
+        val v2 = v1.copy(chapterId = ch2.id, jobid = "j-t2", objectId = "o-t2", name = "4.9.mp4", headOffsetMs = 0)
+
+        val v1Events = CopyOnWriteArrayList<Triple<ChaoxingVideoDragEvent, Int, Long>>()
+        val v1EndCount = AtomicInteger(0)
+        val v2Calls = AtomicInteger(0)
+        val clockMs = AtomicLong(1_000_000L)
+
+        val deps = object : WindowsCourseStudyDependencies {
+            override suspend fun fetchCourseChapters(client: ChaoxingHttpClient, courseId: Long, classId: Int, knownCpi: Long) =
+                ChaoxingCourseChaptersResult(cpi = 3003L, chapters = listOf(ch1, ch2))
+            override suspend fun fetchChapterContent(client: ChaoxingHttpClient, courseId: Long, classId: Int, chapterId: String, cpi: Long) =
+                ChaoxingChapterContent(videos = listOf(if (chapterId == ch1.id) v1 else v2))
+            override suspend fun sendVideoLog(
+                client: ChaoxingHttpClient,
+                task: ChaoxingVideoTask,
+                playingTimeSec: Int,
+                event: ChaoxingVideoDragEvent,
+            ): ChaoxingVideoLogResponse {
+                if (task.id == v2.id) {
+                    v2Calls.incrementAndGet()
+                    return ChaoxingVideoLogResponse(isPassed = false, videoTimeLimit = true)
+                }
+                v1Events.add(Triple(event, playingTimeSec, clockMs.get()))
+                if (event == ChaoxingVideoDragEvent.ENDED) {
+                    return ChaoxingVideoLogResponse(isPassed = v1EndCount.incrementAndGet() >= 2)
+                }
+                return ChaoxingVideoLogResponse(isPassed = false)
+            }
+            override suspend fun completeDocumentTask(client: ChaoxingHttpClient, attachment: ChaoxingChapterAttachment) = true
+            override suspend fun sleep(delayMs: Long) { clockMs.addAndGet(delayMs) }
+            override fun nowMs(): Long = clockMs.get()
+        }
+
+        val controller = WindowsCourseStudyController(
+            clientProvider = { testClient() },
+            scope = this,
+            dependencies = deps,
+        )
+        controller.setMaxConcurrentWatches(1)
+        controller.startWatch(course, listOf(course))
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(0, v1Events.first().second)
+        val firstEnd = v1Events.indexOfFirst { it.first == ChaoxingVideoDragEvent.ENDED }
+        assertEquals(30L, (v1Events[firstEnd].third - v1Events.first().third) / 1000L)
+        assertEquals(60L, (v1Events.last().third - v1Events[firstEnd + 1].third) / 1000L)
+        assertEquals(1, v2Calls.get())
+        assertEquals(1, controller.uiState.value.completedVideosCount)
+        assertEquals(1, controller.uiState.value.skippedCount)
+        assertTrue(controller.uiState.value.logs.any { it.message.contains("videoTimeLimit") })
+    }
 }

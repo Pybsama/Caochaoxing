@@ -630,4 +630,123 @@ class CourseStudyControllerTest {
             }
         }
     }
+
+    @Test
+    fun tailOffsetStartsFromZeroAndUnpassed2xReplaysAt1xAndDetectsVideoTimeLimit() = runTest {
+        val course = ChaoxingCourse("军事理论", "王老师", 3001L, 4001, "", cpi = 900003L)
+        val ch1 = ChaoxingChapterNode("ch-tail", "4.3 军事思想", "", course.courseId, course.classId, pendingJobCount = 1)
+        val ch2 = ChaoxingChapterNode("ch-limit", "4.9 经济建设", "", course.courseId, course.classId, pendingJobCount = 1)
+
+        // Video 1: headOffsetMs is already at tail (59s / 60s), doublespeed = 1 (2x first pass),
+        // server rejects 2x pass and only marks passed after a full 1x replay pass!
+        val video1 = ChaoxingVideoTask(
+            courseId = course.courseId,
+            classId = course.classId,
+            chapterId = ch1.id,
+            cpi = 900003L,
+            userid = "u1",
+            jobid = "job-tail",
+            objectId = "obj-tail",
+            name = "4.3.mp4",
+            otherInfo = "nodeId_1",
+            dtoken = "dt-tail",
+            duration = 60,
+            attDuration = 60,
+            attDurationEnc = "enc",
+            doublespeed = 1,
+            reportTimeInterval = 30,
+            headOffsetMs = 59_000,
+            reportUrl = "https://mooc1-2.chaoxing.com/mooc-ans/multimedia/log/a/900003",
+        )
+        // Video 2: server immediately returns videoTimeLimit = true.
+        val video2 = video1.copy(
+            chapterId = ch2.id,
+            jobid = "job-limit",
+            objectId = "obj-limit",
+            name = "4.9.mp4",
+            headOffsetMs = 0,
+        )
+
+        val v1Events = CopyOnWriteArrayList<Triple<ChaoxingVideoDragEvent, Int, Long>>()
+        val v1EndCount = AtomicInteger(0)
+        val v2Calls = AtomicInteger(0)
+        val clock = AtomicLong(1_700_000_000_000L)
+
+        val deps = object : CourseStudyDependencies {
+            override suspend fun fetchCourseChapters(
+                client: ChaoxingHttpClient,
+                courseId: Long,
+                classId: Int,
+                knownCpi: Long,
+            ) = ChaoxingCourseChaptersResult(cpi = 900003L, chapters = listOf(ch1, ch2))
+
+            override suspend fun fetchChapterContent(
+                client: ChaoxingHttpClient,
+                courseId: Long,
+                classId: Int,
+                chapterId: String,
+                cpi: Long,
+            ) = ChaoxingChapterContent(videos = listOf(if (chapterId == ch1.id) video1 else video2))
+
+            override suspend fun sendVideoLog(
+                client: ChaoxingHttpClient,
+                task: ChaoxingVideoTask,
+                playingTimeSec: Int,
+                event: ChaoxingVideoDragEvent,
+            ): ChaoxingVideoLogResponse {
+                if (task.id == video2.id) {
+                    v2Calls.incrementAndGet()
+                    return ChaoxingVideoLogResponse(isPassed = false, videoTimeLimit = true)
+                }
+                v1Events.add(Triple(event, playingTimeSec, clock.get()))
+                if (event == ChaoxingVideoDragEvent.ENDED) {
+                    val endIdx = v1EndCount.incrementAndGet()
+                    return ChaoxingVideoLogResponse(isPassed = endIdx >= 2)
+                }
+                return ChaoxingVideoLogResponse(isPassed = false)
+            }
+
+            override suspend fun completeDocumentTask(
+                client: ChaoxingHttpClient,
+                attachment: ChaoxingChapterAttachment,
+            ) = true
+
+            override suspend fun sleep(delayMs: Long) {
+                clock.addAndGet(delayMs)
+            }
+
+            override fun nowMs(): Long = clock.get()
+        }
+
+        val client = demoClient()
+        val controller = CourseStudyController(
+            clientProvider = { client },
+            scope = this,
+            dependencies = deps,
+        )
+        controller.setMaxConcurrentWatches(1)
+        controller.startWatch(course, listOf(course))
+        advanceUntilIdle()
+
+        // Video 1 started at 0 (not 59s), finished pass 1 in 30s wall clock (2x), replayed pass 2 in 60s wall clock (1x), and passed!
+        assertEquals(ChaoxingVideoDragEvent.PLAY, v1Events.first().first)
+        assertEquals(0, v1Events.first().second)
+        val firstEndIndex = v1Events.indexOfFirst { it.first == ChaoxingVideoDragEvent.ENDED }
+        assertTrue("Expected first ENDED event", firstEndIndex > 0)
+        val pass1WallSec = (v1Events[firstEndIndex].third - v1Events.first().third) / 1000L
+        assertEquals(30L, pass1WallSec)
+        val pass2PlayIndex = firstEndIndex + 1
+        assertEquals(ChaoxingVideoDragEvent.PLAY, v1Events[pass2PlayIndex].first)
+        assertEquals(0, v1Events[pass2PlayIndex].second)
+        val pass2WallSec = (v1Events.last().third - v1Events[pass2PlayIndex].third) / 1000L
+        assertEquals(60L, pass2WallSec)
+
+        // Video 2 stopped immediately on videoTimeLimit without wasting heartbeats
+        assertEquals(1, v2Calls.get())
+        val state = controller.uiState.value
+        assertEquals(1, state.completedVideosCount)
+        assertEquals(1, state.skippedCount)
+        assertTrue(state.logs.any { it.message.contains("videoTimeLimit") })
+        assertTrue(state.logs.any { it.message.contains("自动降为 1x") })
+    }
 }
