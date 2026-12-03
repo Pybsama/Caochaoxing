@@ -313,6 +313,59 @@ class ServicesAndSignExecutorTest {
         }
     }
 
+    @Test
+    fun `preSign accepts QR scan page marker and face sign sends referer faceCode and retries faceFail`() = runBlocking {
+        val signCalls = AtomicInteger(0)
+        withServer(
+            handler = { req ->
+                when (req.requestUrl?.encodedPath) {
+                    "/newsign/preSign" -> MockResponse().setBody("<html><body><div>扫一扫</div></body></html>")
+                    "/pptSign/analysis" -> MockResponse().setBody("")
+                    "/pptSign/check-face-result" -> MockResponse().setBody("""{"enc":"face-enc-2026","code":"fc-7788"}""")
+                    "/pptSign/stuSignajax" -> {
+                        if (signCalls.incrementAndGet() == 1) {
+                            MockResponse().setBody("faceFail_2")
+                        } else {
+                            MockResponse().setBody("success")
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            },
+        ) { _, endpoints, recorded ->
+            val client = ChaoxingHttpClient.createForLoopbackTesting(syntheticSession())
+            try {
+                val activity = syntheticActivity(id = 9001L)
+                assertEquals(
+                    ChaoxingSignActivityStatus.READY_TO_SIGN,
+                    ChaoxingSignExecutor.preSign(endpoints, client, activity),
+                )
+                val outcome = ChaoxingSignExecutor.signQrCode(
+                    endpoints = endpoints,
+                    client = client,
+                    activity = activity,
+                    qrResult = ChaoxingQrCodeParseResult(aid = 9001L, code = "c1", enc = "qr-enc"),
+                    faceImageObjectId = "face-obj-2026",
+                )
+                assertTrue(outcome.success)
+                val faceReq = recorded.first { it.path == "/pptSign/check-face-result" }
+                assertTrue(faceReq.headers["Referer"].orEmpty().contains("/newsign/preSign"))
+
+                val signReqs = recorded.filter { it.path == "/pptSign/stuSignajax" }
+                assertEquals(2, signReqs.size)
+                assertEquals("face-enc-2026", signReqs[0].formValue("faceEnc"))
+                assertEquals("fc-7788", signReqs[0].formValue("faceCode"))
+                assertEquals("0", signReqs[0].formValue("faceFailConfirmed"))
+                assertNull(signReqs[0].formValue("faceFailCode"))
+
+                assertEquals("2", signReqs[1].formValue("faceFailCode"))
+                assertEquals("1", signReqs[1].formValue("faceFailConfirmed"))
+            } finally {
+                client.invalidate()
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Required Case 2: parseActivitiesJson & fetchSignDetail boolean compatibility
     // -------------------------------------------------------------------------

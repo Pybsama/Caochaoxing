@@ -189,11 +189,14 @@ fun SignHistoryScreen(
                             )
 
                             if (entry.summary.isNotBlank()) {
+                                val hasFailures = entry.alreadySignedCount?.let { prior ->
+                                    entry.totalCount > entry.successCount + prior
+                                } ?: (entry.totalCount > entry.successCount)
                                 Text(
                                     text = entry.summary,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = CxPalette.inkSecondary,
-                                    maxLines = 2,
+                                    color = if (hasFailures) CxPalette.cinnabar else CxPalette.inkSecondary,
+                                    maxLines = 4,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }

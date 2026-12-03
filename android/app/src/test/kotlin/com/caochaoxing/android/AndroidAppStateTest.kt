@@ -570,6 +570,23 @@ class AndroidAppStateTest {
         assertEquals(105L, state.uiState.value.signHistory.first().activeId)
         assertEquals(6L, state.uiState.value.signHistory.last().activeId)
 
+        // Multi-account sign history must preserve concrete failure reasons without leaking raw phone numbers.
+        state.recordSignHistory(
+            activity = pendingAct.copy(id = 777L, nameOne = "123签到"),
+            token = state.sessionToken,
+            results = listOf(
+                BatchSignResult.from(account1, Result.failure(ChaoxingError.AlreadySigned())),
+                BatchSignResult.from(account2, Result.failure(ChaoxingError.QrCodeExpired())),
+            ),
+        )
+        val multiHistory = state.uiState.value.signHistory.first()
+        assertEquals(0, multiHistory.successCount)
+        assertEquals(1, multiHistory.alreadySignedCount)
+        assertEquals(2, multiHistory.totalCount)
+        assertTrue(multiHistory.summary.contains("乙"))
+        assertTrue(multiHistory.summary.contains("过期"))
+        assertFalse(multiHistory.summary.contains(account2.phoneNumber))
+
         // Batch sign with CaptchaRequired -> suspends on requestCaptchaValidation until completeCaptcha is called.
         val batchDeferred = async {
             state.executeSignBatch(

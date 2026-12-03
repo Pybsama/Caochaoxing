@@ -1126,6 +1126,17 @@ class AndroidAppState(
         val counts = results.signCounts()
         val stopNotice = "已停止，仅统计已返回的结果"
         val status = if (stopped) "$stopNotice。${counts.description}" else counts.description
+        val failedResults = results.filter { it.disposition == BatchSignDisposition.FAILED_OR_UNCONFIRMED }
+        val failureSummary = when {
+            stopped -> stopNotice
+            failedResults.isEmpty() -> ""
+            results.size == 1 -> failedResults.single().message
+            else -> failedResults.joinToString("；") { item ->
+                val label = item.accountName.trim().takeIf { it.isNotEmpty() && it != item.phoneNumber }
+                    ?: if (item.phoneNumber.length >= 4) "尾号${item.phoneNumber.takeLast(4)}" else "账号"
+                "$label: ${item.message}"
+            }.take(240)
+        }
         val entry = if (results.isEmpty()) null else ChaoxingSignHistoryEntry(
             activeId = activity.id,
             activityName = activity.nameOne.ifEmpty { activity.signType.displayName },
@@ -1134,8 +1145,7 @@ class AndroidAppState(
             successCount = counts.accepted,
             alreadySignedCount = counts.alreadySigned,
             totalCount = counts.total,
-            summary = if (stopped) stopNotice else results.singleOrNull()
-                ?.takeIf { it.disposition == BatchSignDisposition.FAILED_OR_UNCONFIRMED }?.message.orEmpty(),
+            summary = failureSummary,
         )
         updatePersistableState(persist = entry != null) { current ->
             if (!isCurrentLocked(token)) return@updatePersistableState null

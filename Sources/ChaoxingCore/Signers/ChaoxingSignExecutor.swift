@@ -61,10 +61,9 @@ public enum ChaoxingSignExecutor {
         }
         if let status = attendanceStatus(in: body) {
             if signedStatuses.contains(status) { return .alreadySigned }
-            guard status == 0 else { throw ChaoxingError.parseFailed("无法确认预签到状态") }
         } else {
-            // Accept an actual activity form, never an arbitrary successful HTTP document.
-            let marker = #"(?:id|name)\s*=\s*["']activePrimaryId["']"#
+            // Accept an actual Chaoxing sign page (including QR "扫一扫"), never an arbitrary/maintenance document.
+            let marker = #"(?:id|name)\s*=\s*["'](?:activePrimaryId|activeId|signId)["']|stuSignajax|扫一扫|点击签到|输入签到码|绘制手势|位置签到|二维码签到|拍照签到"#
             guard body.range(of: marker, options: .regularExpression) != nil else {
                 throw ChaoxingError.parseFailed("预签到响应不是可识别的活动页面")
             }
@@ -227,7 +226,7 @@ public enum ChaoxingSignExecutor {
         try await appendFaceParameters(
             to: &items,
             client: client,
-            activeId: activity.id,
+            activity: activity,
             faceImageObjectId: faceImageObjectId
         )
         return try await submitSign(client: client, activity: activity, queryItems: items, location: location)
@@ -274,7 +273,7 @@ public enum ChaoxingSignExecutor {
         try await appendFaceParameters(
             to: &items,
             client: client,
-            activeId: targetActiveId,
+            activity: activity,
             faceImageObjectId: faceImageObjectId
         )
         return try await submitSign(client: client, activity: activity, queryItems: items, location: location)
@@ -319,20 +318,21 @@ public enum ChaoxingSignExecutor {
     private static func appendFaceParameters(
         to items: inout [URLQueryItem],
         client: ChaoxingHTTPClient,
-        activeId: Int64,
+        activity: ChaoxingSignActivity,
         faceImageObjectId: String?
     ) async throws {
         guard let faceImageObjectId, !faceImageObjectId.isEmpty else { return }
-        let faceEnc = try await ChaoxingFaceService.checkFaceResultAndGetEnc(
+        let faceResult = try await ChaoxingFaceService.checkFaceResult(
             client: client,
             objectId: faceImageObjectId,
-            activeId: activeId
+            activeId: activity.id,
+            refererURL: preSignURL(client: client, activity: activity).absoluteString
         )
         items.append(URLQueryItem(name: "currentFaceId", value: faceImageObjectId))
         items.append(URLQueryItem(name: "ifCFP", value: "0"))
-        items.append(URLQueryItem(name: "faceEnc", value: faceEnc))
-        items.append(URLQueryItem(name: "faceCode", value: ""))
-        items.append(URLQueryItem(name: "faceEncAid", value: ""))
+        items.append(URLQueryItem(name: "faceEnc", value: faceResult.enc))
+        items.append(URLQueryItem(name: "faceCode", value: faceResult.code ?? ""))
+        items.append(URLQueryItem(name: "faceFailConfirmed", value: "0"))
     }
 
     private static func buildLocationJSON(_ location: ChaoxingLocationSignInfo, includeMockData: Bool) -> String {
@@ -408,6 +408,20 @@ public enum ChaoxingSignExecutor {
         }
         if result.hasPrefix("checkFace_") {
             throw ChaoxingError.faceError("需要人脸识别校验: \(result)")
+        }
+        if result.hasPrefix("faceFail_") {
+            let codeStr = String(result.dropFirst("faceFail_".count))
+            guard let failCode = Int(codeStr) else {
+                throw ChaoxingError.faceError("未通过人脸校验")
+            }
+            let alreadyRetried = queryItems.contains { $0.name == "faceFailCode" }
+            if alreadyRetried {
+                throw ChaoxingError.faceError(failCode == 2 ? "活体检测失败" : "未通过人脸校验")
+            }
+            var retriedItems = queryItems.filter { $0.name != "faceFailCode" && $0.name != "faceFailConfirmed" }
+            retriedItems.append(URLQueryItem(name: "faceFailCode", value: String(failCode)))
+            retriedItems.append(URLQueryItem(name: "faceFailConfirmed", value: "1"))
+            return try await submitSign(client: client, activity: activity, queryItems: retriedItems, location: location)
         }
         throw ChaoxingError.serverMessage(result.isEmpty ? "签到失败（空响应）" : result)
     }

@@ -89,6 +89,14 @@ object ChaoxingCloudDriveService {
 }
 
 /**
+ * Result returned by `/pptSign/check-face-result`.
+ */
+data class ChaoxingFaceCheckResult(
+    val enc: String,
+    val code: String? = null,
+)
+
+/**
  * Fetches stored user face profile object IDs and submits face check-in verifications for `faceEnc`.
  */
 object ChaoxingFaceService {
@@ -125,19 +133,21 @@ object ChaoxingFaceService {
         return formatted
     }
 
-    suspend fun checkFaceResultAndGetEnc(
+    suspend fun checkFaceResult(
         client: ChaoxingHttpClient,
         objectId: String,
         activeId: Long,
-    ): String =
-        checkFaceResultAndGetEnc(ChaoxingEndpoints.PRODUCTION, client, objectId, activeId)
+        refererUrl: String? = null,
+    ): ChaoxingFaceCheckResult =
+        checkFaceResult(ChaoxingEndpoints.PRODUCTION, client, objectId, activeId, refererUrl)
 
-    internal suspend fun checkFaceResultAndGetEnc(
+    internal suspend fun checkFaceResult(
         endpoints: ChaoxingEndpoints,
         client: ChaoxingHttpClient,
         objectId: String,
         activeId: Long,
-    ): String {
+        refererUrl: String? = null,
+    ): ChaoxingFaceCheckResult {
         val cxtime = System.currentTimeMillis().toString()
         val faceResultStr = buildJsonObject {
             put("currentFaceId", objectId)
@@ -153,9 +163,29 @@ object ChaoxingFaceService {
                 "faceResult" to faceResultStr,
             ),
         )
-        val response = client.get(url)
+        val headers = if (!refererUrl.isNullOrBlank()) mapOf("Referer" to refererUrl) else emptyMap()
+        val response = client.get(url, headers = headers)
         val json = if (response.isSuccessful) parseJsonObjectOrNull(response.body) else null
-        return json?.stringOnlyOrNull("enc")?.takeIf { it.isNotEmpty() }
+        val enc = json?.stringOnlyOrNull("enc")?.takeIf { it.isNotEmpty() }
             ?: throw ChaoxingError.FaceError("获取人脸校验凭证 faceEnc 失败")
+        val code = json.stringOrNumberString("code")?.takeIf { it.isNotEmpty() }
+        return ChaoxingFaceCheckResult(enc = enc, code = code)
     }
+
+    suspend fun checkFaceResultAndGetEnc(
+        client: ChaoxingHttpClient,
+        objectId: String,
+        activeId: Long,
+        refererUrl: String? = null,
+    ): String =
+        checkFaceResult(ChaoxingEndpoints.PRODUCTION, client, objectId, activeId, refererUrl).enc
+
+    internal suspend fun checkFaceResultAndGetEnc(
+        endpoints: ChaoxingEndpoints,
+        client: ChaoxingHttpClient,
+        objectId: String,
+        activeId: Long,
+        refererUrl: String? = null,
+    ): String =
+        checkFaceResult(endpoints, client, objectId, activeId, refererUrl).enc
 }

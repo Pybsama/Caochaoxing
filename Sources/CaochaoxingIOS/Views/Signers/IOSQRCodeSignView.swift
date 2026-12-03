@@ -514,9 +514,21 @@ struct IOSStandaloneQRCodeSignView: View {
             try appState.checkSession(token)
             didFinishBatch = true
             results = collected
-            let success = collected.filter(\.success).count
-            appState.statusMessage = "扫码完成：\(success)/\(collected.count) 成功"
-            await appState.recordSignHistory(activity: activity, successCount: success, totalCount: collected.count, summary: collected.first?.message ?? "扫码完成")
+            let counts = ChaoxingSignCounts(dispositions: collected.map(\.disposition))
+            appState.statusMessage = counts.summary
+            let failedSummary = collected.filter { $0.disposition == .failedOrUnconfirmed }.map { item in
+                let label = (!item.accountName.isEmpty && item.accountName != item.phoneNumber)
+                    ? item.accountName
+                    : (item.phoneNumber.count >= 4 ? "尾号\(item.phoneNumber.suffix(4))" : "账号")
+                return collected.count == 1 ? item.message : "\(label): \(item.message)"
+            }.joined(separator: "；")
+            await appState.recordSignHistory(
+                activity: activity,
+                successCount: counts.accepted,
+                alreadySignedCount: counts.alreadySigned,
+                totalCount: counts.total,
+                summary: String(failedSummary.prefix(240))
+            )
         } catch {
             guard appState.isCurrent(token) else { return }
             if error is CancellationError || Task.isCancelled {

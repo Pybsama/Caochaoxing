@@ -557,7 +557,13 @@ struct IOSSignWorkspaceView: View {
             batchResults = collected
             let counts = ChaoxingSignCounts(dispositions: collected.map(\.disposition))
             appState.statusMessage = counts.summary
-            await appState.recordSignHistory(activity: activity, successCount: counts.accepted, alreadySignedCount: counts.alreadySigned, totalCount: counts.total, summary: "")
+            let failedSummary = collected.filter { $0.disposition == .failedOrUnconfirmed }.map { item in
+                let label = (!item.accountName.isEmpty && item.accountName != item.phoneNumber)
+                    ? item.accountName
+                    : (item.phoneNumber.count >= 4 ? "尾号\(item.phoneNumber.suffix(4))" : "账号")
+                return collected.count == 1 ? item.message : "\(label): \(item.message)"
+            }.joined(separator: "；")
+            await appState.recordSignHistory(activity: activity, successCount: counts.accepted, alreadySignedCount: counts.alreadySigned, totalCount: counts.total, summary: String(failedSummary.prefix(240)))
             try appState.checkSession(token)
             await loadActivityInfo()
         } catch {

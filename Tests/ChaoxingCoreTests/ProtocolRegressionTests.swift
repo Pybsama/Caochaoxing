@@ -273,4 +273,60 @@ extension ProtocolRegressionTests {
         #expect(detail.isRefreshQRCode)
         #expect(detail.targetLocation?.rangeMeters == 200)
     }
+
+    @Test("preSign accepts QR scan page and face sign sends referer, faceCode, and retries faceFail")
+    func preSignQrMarkerAndFaceFailRetry() async throws {
+        let c = client(body: "{}")
+        ProtocolMockURLProtocol.store.reset { request in
+            let path = request.url?.path ?? ""
+            if path.contains("preSign") {
+                return (200, Data("<html><body><div>扫一扫</div></body></html>".utf8))
+            }
+            if path.contains("analysis") {
+                return (200, Data())
+            }
+            if path.contains("check-face-result") {
+                return (200, Data("{\"enc\":\"face-enc-2026\",\"code\":\"fc-7788\"}".utf8))
+            }
+            if path.contains("stuSignajax") {
+                let count = ProtocolMockURLProtocol.store.requests.filter { $0.url?.path.contains("stuSignajax") == true }.count
+                return (200, Data((count == 1 ? "faceFail_2" : "success").utf8))
+            }
+            return (404, Data())
+        }
+        let status = try await ChaoxingSignExecutor.preSign(client: c, activity: Self.activity)
+        #expect(status == .readyToSign)
+        let outcome = try await ChaoxingSignExecutor.signQRCode(
+            client: c,
+            activity: Self.activity,
+            qrResult: ChaoxingQRCodeParseResult(aid: 101, code: "c1", enc: "qr-enc"),
+            faceImageObjectId: "face-obj-2026"
+        )
+        #expect(outcome.success)
+        let faceReq = try #require(ProtocolMockURLProtocol.store.requests.first { $0.url?.path.contains("check-face-result") == true })
+        #expect(faceReq.value(forHTTPHeaderField: "Referer")?.contains("/newsign/preSign") == true)
+        let signReqs = ProtocolMockURLProtocol.store.requests.filter { $0.url?.path.contains("stuSignajax") == true }
+        #expect(signReqs.count == 2)
+        func readBody(_ req: URLRequest) -> String {
+            var data = req.httpBody
+            if data == nil, let stream = req.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var collected = Data()
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buffer, maxLength: buffer.count)
+                    if n > 0 { collected.append(buffer, count: n) } else { break }
+                }
+                data = collected
+            }
+            return data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        }
+        let firstBody = readBody(signReqs[0])
+        let secondBody = readBody(signReqs[1])
+        #expect(firstBody.contains("faceCode=fc-7788"))
+        #expect(firstBody.contains("faceFailConfirmed=0"))
+        #expect(secondBody.contains("faceFailCode=2"))
+        #expect(secondBody.contains("faceFailConfirmed=1"))
+    }
 }

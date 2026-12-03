@@ -47,7 +47,9 @@ object ChaoxingSignExecutor {
     )
     private val PRIMARY_ATTEND_STATUS_REGEX = Regex(""""primaryAttend"\s*:\s*\{[^{}]*?"status"\s*:\s*(\d+)""")
     private val SIGN_STATUS_REGEX = Regex("""signstatus\s*=\s*(\d+)""")
-    private val ACTIVE_PRIMARY_ID_MARKER_REGEX = Regex("""(?:id|name)\s*=\s*["']activePrimaryId["']""")
+    private val PRE_SIGN_ACTIVITY_MARKER_REGEX = Regex(
+        """(?:id|name)\s*=\s*["'](?:activePrimaryId|activeId|signId)["']|stuSignajax|扫一扫|点击签到|输入签到码|绘制手势|位置签到|二维码签到|拍照签到""",
+    )
     private val ANALYSIS_CODE_REGEX = Regex("""code='\+'([a-f0-9]+)'""")
 
     fun preSignUrl(client: ChaoxingHttpClient, activity: ChaoxingSignActivity): String =
@@ -122,11 +124,8 @@ object ChaoxingSignExecutor {
             if (status in SIGNED_STATUSES) {
                 return ChaoxingSignActivityStatus.ALREADY_SIGNED
             }
-            if (status != 0) {
-                throw ChaoxingError.ParseFailed("无法确认预签到状态")
-            }
-        } else if (!ACTIVE_PRIMARY_ID_MARKER_REGEX.containsMatchIn(body)) {
-            // Accept an actual activity form, never an arbitrary successful HTTP document.
+        } else if (!PRE_SIGN_ACTIVITY_MARKER_REGEX.containsMatchIn(body)) {
+            // Accept an actual Chaoxing sign page (including QR "扫一扫"), never an arbitrary/maintenance document.
             throw ChaoxingError.ParseFailed("预签到响应不是可识别的活动页面")
         }
 
@@ -350,7 +349,7 @@ object ChaoxingSignExecutor {
             items.add("enc2" to enc2)
         }
         items.add("locationResult" to buildLocationJson(location, includeMockData = true))
-        appendFaceParameters(endpoints, items, client, activeId = activity.id, faceImageObjectId = faceImageObjectId)
+        appendFaceParameters(endpoints, items, client, activity = activity, faceImageObjectId = faceImageObjectId)
         return submitSign(endpoints, client, activity, items)
     }
 
@@ -414,7 +413,7 @@ object ChaoxingSignExecutor {
         if (captchaValidate != null) {
             items.add("validate" to captchaValidate)
         }
-        appendFaceParameters(endpoints, items, client, activeId = targetActiveId, faceImageObjectId = faceImageObjectId)
+        appendFaceParameters(endpoints, items, client, activity = activity, faceImageObjectId = faceImageObjectId)
         return submitSign(endpoints, client, activity, items)
     }
 
@@ -478,21 +477,22 @@ object ChaoxingSignExecutor {
         endpoints: ChaoxingEndpoints,
         items: MutableList<Pair<String, String>>,
         client: ChaoxingHttpClient,
-        activeId: Long,
+        activity: ChaoxingSignActivity,
         faceImageObjectId: String?,
     ) {
         if (faceImageObjectId.isNullOrEmpty()) return
-        val faceEnc = ChaoxingFaceService.checkFaceResultAndGetEnc(
+        val faceResult = ChaoxingFaceService.checkFaceResult(
             endpoints = endpoints,
             client = client,
             objectId = faceImageObjectId,
-            activeId = activeId,
+            activeId = activity.id,
+            refererUrl = preSignUrl(endpoints, client, activity),
         )
         items.add("currentFaceId" to faceImageObjectId)
         items.add("ifCFP" to "0")
-        items.add("faceEnc" to faceEnc)
-        items.add("faceCode" to "")
-        items.add("faceEncAid" to "")
+        items.add("faceEnc" to faceResult.enc)
+        items.add("faceCode" to faceResult.code.orEmpty())
+        items.add("faceFailConfirmed" to "0")
     }
 
     private fun buildLocationJson(
@@ -566,6 +566,19 @@ object ChaoxingSignExecutor {
         }
         if (result.startsWith("checkFace_")) {
             throw ChaoxingError.FaceError("需要人脸识别校验: $result")
+        }
+        if (result.startsWith("faceFail_")) {
+            val failCode = result.removePrefix("faceFail_").toIntOrNull()
+                ?: throw ChaoxingError.FaceError("未通过人脸校验")
+            val alreadyRetried = queryItems.any { it.first == "faceFailCode" }
+            if (alreadyRetried) {
+                val reason = if (failCode == 2) "活体检测失败" else "未通过人脸校验"
+                throw ChaoxingError.FaceError(reason)
+            }
+            val retriedItems = queryItems
+                .filterNot { it.first == "faceFailCode" || it.first == "faceFailConfirmed" } +
+                listOf("faceFailCode" to failCode.toString(), "faceFailConfirmed" to "1")
+            return submitSign(endpoints, client, activity, retriedItems)
         }
         throw ChaoxingError.ServerMessage(result.ifEmpty { "签到失败（空响应）" })
     }

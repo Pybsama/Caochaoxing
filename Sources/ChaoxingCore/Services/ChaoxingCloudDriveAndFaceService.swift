@@ -82,6 +82,16 @@ public enum ChaoxingCloudDriveService {
     }
 }
 
+public struct ChaoxingFaceCheckResult: Sendable, Equatable {
+    public let enc: String
+    public let code: String?
+
+    public init(enc: String, code: String? = nil) {
+        self.enc = enc
+        self.code = code
+    }
+}
+
 public enum ChaoxingFaceService {
     private static let profileFaceURL = URL(string: "https://mobilelearn.chaoxing.com/v2/apis/sign/collectionfilephotoEnc?DB_STRATEGY=DEFAULT")!
     private static let checkFaceBase = "https://mobilelearn.chaoxing.com/pptSign/check-face-result?DB_STRATEGY=PRIMARY_KEY&STRATEGY_PARA=activeId"
@@ -106,11 +116,12 @@ public enum ChaoxingFaceService {
         return url
     }
 
-    public static func checkFaceResultAndGetEnc(
+    public static func checkFaceResult(
         client: ChaoxingHTTPClient,
         objectId: String,
-        activeId: Int64
-    ) async throws -> String {
+        activeId: Int64,
+        refererURL: String? = nil
+    ) async throws -> ChaoxingFaceCheckResult {
         let cxtime = String(Int64(Date().timeIntervalSince1970 * 1000))
         let faceResultDict: [String: Any] = [
             "currentFaceId": objectId,
@@ -132,12 +143,34 @@ public enum ChaoxingFaceService {
         guard let url = components.url else {
             throw ChaoxingError.faceError("人脸校验 URL 无效")
         }
-        let (data, response) = try await client.get(url)
+        let headers: [String: String] = if let refererURL, !refererURL.isEmpty {
+            ["Referer": refererURL]
+        } else {
+            [:]
+        }
+        let (data, response) = try await client.get(url, headers: headers)
         guard (200..<300).contains(response.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let enc = json["enc"] as? String, !enc.isEmpty else {
             throw ChaoxingError.faceError("获取人脸校验凭证 faceEnc 失败")
         }
-        return enc
+        let rawCode: String?
+        if let str = json["code"] as? String, !str.isEmpty {
+            rawCode = str
+        } else if let num = json["code"] as? NSNumber {
+            rawCode = num.stringValue
+        } else {
+            rawCode = nil
+        }
+        return ChaoxingFaceCheckResult(enc: enc, code: rawCode)
+    }
+
+    public static func checkFaceResultAndGetEnc(
+        client: ChaoxingHTTPClient,
+        objectId: String,
+        activeId: Int64,
+        refererURL: String? = nil
+    ) async throws -> String {
+        try await checkFaceResult(client: client, objectId: objectId, activeId: activeId, refererURL: refererURL).enc
     }
 }
