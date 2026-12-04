@@ -38,39 +38,42 @@ public enum ChaoxingSignExecutor {
         activity: ChaoxingSignActivity
     ) async throws -> ChaoxingSignActivityStatus {
         let url = preSignURL(client: client, activity: activity)
-        var (data, response) = try await client.postForm(url, items: [("ext", activity.extContent)])
-        if response.statusCode == 403 || response.statusCode == 401 || response.statusCode == 302 || isLoginPage(data, response: response) {
-            _ = try await ChaoxingAuthService.reLogin(client: client)
-            (data, response) = try await client.postForm(url, items: [("ext", activity.extContent)])
-            if response.statusCode == 403 || response.statusCode == 401 || isLoginPage(data, response: response) {
-                throw ChaoxingError.sessionExpired()
+        return try await client.withConcurrentRefreshRetry { retryCtx in
+            var (data, response) = try await client.postForm(url, items: [("ext", activity.extContent)])
+            if response.statusCode == 403 || response.statusCode == 401 || response.statusCode == 302 || isLoginPage(data, response: response) {
+                retryCtx.didReLogin = true
+                _ = try await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)
+                (data, response) = try await client.postForm(url, items: [("ext", activity.extContent)])
+                if response.statusCode == 403 || response.statusCode == 401 || response.statusCode == 302 || isLoginPage(data, response: response) {
+                    throw ChaoxingError.sessionExpired()
+                }
             }
-        }
-        guard (200..<300).contains(response.statusCode) else {
-            throw ChaoxingError.networkError(statusCode: response.statusCode, message: "预签到请求失败")
-        }
-
-        let body = String(data: data, encoding: .utf8) ?? ""
-        if body.contains("校验失败，未查询到活动数据") {
-            throw ChaoxingError.noPermission()
-        }
-
-        try Task.checkCancellation()
-        if body.contains("下次早点哦") {
-            return .expired
-        }
-        if let status = attendanceStatus(in: body) {
-            if signedStatuses.contains(status) { return .alreadySigned }
-        } else {
-            // Accept an actual Chaoxing sign page (including QR "扫一扫"), never an arbitrary/maintenance document.
-            let marker = #"(?:id|name)\s*=\s*["'](?:activePrimaryId|activeId|signId)["']|stuSignajax|扫一扫|点击签到|输入签到码|绘制手势|位置签到|二维码签到|拍照签到"#
-            guard body.range(of: marker, options: .regularExpression) != nil else {
-                throw ChaoxingError.parseFailed("预签到响应不是可识别的活动页面")
+            guard (200..<300).contains(response.statusCode) else {
+                throw ChaoxingError.networkError(statusCode: response.statusCode, message: "预签到请求失败")
             }
+
+            let body = String(data: data, encoding: .utf8) ?? ""
+            if body.contains("校验失败，未查询到活动数据") {
+                throw ChaoxingError.noPermission()
+            }
+
+            try Task.checkCancellation()
+            if body.contains("下次早点哦") {
+                return .expired
+            }
+            if let status = attendanceStatus(in: body) {
+                if signedStatuses.contains(status) { return .alreadySigned }
+            } else {
+                // Accept an actual Chaoxing sign page (including QR "扫一扫"), never an arbitrary/maintenance document.
+                let marker = #"(?:id|name)\s*=\s*["'](?:activePrimaryId|activeId|signId)["']|stuSignajax|扫一扫|点击签到|输入签到码|绘制手势|位置签到|二维码签到|拍照签到"#
+                guard body.range(of: marker, options: .regularExpression) != nil else {
+                    throw ChaoxingError.parseFailed("预签到响应不是可识别的活动页面")
+                }
+            }
+            try? await postAnalysis(client: client, activeId: activity.id)
+            try Task.checkCancellation()
+            return .readyToSign
         }
-        try? await postAnalysis(client: client, activeId: activity.id)
-        try Task.checkCancellation()
-        return .readyToSign
     }
 
     private static func isLoginPage(_ data: Data, response: HTTPURLResponse) -> Bool {
@@ -127,12 +130,30 @@ public enum ChaoxingSignExecutor {
             URLQueryItem(name: "activeId", value: String(activeId)),
             URLQueryItem(name: "signCode", value: signCode)
         ]
-        let (data, response) = try await client.get(components.chaoxingQueryURL!)
-        guard (200..<300).contains(response.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ChaoxingError.parseFailed("校验签到码响应失败")
+        guard let url = components.chaoxingQueryURL else {
+            throw ChaoxingError.parseFailed("校验签到码 URL 无效")
         }
-        return (json["result"] as? NSNumber)?.intValue == 1
+        return try await client.withConcurrentRefreshRetry { retryCtx in
+            var (data, response) = try await client.get(url)
+            var json = (200..<300).contains(response.statusCode)
+                ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                : nil
+            if response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302
+                || ((200..<300).contains(response.statusCode) && json == nil)
+                || isLoginPage(data, response: response) {
+                retryCtx.didReLogin = true
+                if (try? await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)) != nil {
+                    (data, response) = try await client.get(url)
+                    json = (200..<300).contains(response.statusCode)
+                        ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                        : nil
+                }
+            }
+            guard let json else {
+                throw ChaoxingError.parseFailed("校验签到码响应失败")
+            }
+            return (json["result"] as? NSNumber)?.intValue == 1
+        }
     }
 
     public static func isQRCodeExpired(
@@ -207,8 +228,8 @@ public enum ChaoxingSignExecutor {
             URLQueryItem(name: "courseId", value: String(activity.courseId)),
             URLQueryItem(name: "uid", value: String(client.session.puid)),
             URLQueryItem(name: "clientip", value: ""),
-            URLQueryItem(name: "latitude", value: String(location.randomizedLatitude)),
-            URLQueryItem(name: "longitude", value: String(location.randomizedLongitude)),
+            URLQueryItem(name: "latitude", value: String(format: "%.6f", location.randomizedLatitude)),
+            URLQueryItem(name: "longitude", value: String(format: "%.6f", location.randomizedLongitude)),
             URLQueryItem(name: "fid", value: String(client.session.configuredFid)),
             URLQueryItem(name: "appType", value: "15"),
             URLQueryItem(name: "ifTiJiao", value: "1"),
@@ -365,19 +386,26 @@ public enum ChaoxingSignExecutor {
         }
         let referer = preSignURL(client: client, activity: activity).absoluteString
         let formItems = queryItems.map { ($0.name, $0.value ?? "") }
-        let (data, response) = try await client.postForm(
-            url,
-            items: formItems,
-            headers: [
-                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "Referer": referer,
-                "X-Requested-With": "XMLHttpRequest"
-            ]
-        )
+        let (data, response) = try await client.withConcurrentRefreshRetry { _ in
+            try await client.postForm(
+                url,
+                items: formItems,
+                headers: [
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                    "Referer": referer,
+                    "X-Requested-With": "XMLHttpRequest"
+                ]
+            )
+        }
         guard (200..<300).contains(response.statusCode) else {
             throw ChaoxingError.networkError(statusCode: response.statusCode, message: "签到请求失败")
         }
         let result = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        ChaoxingDiagnostics.record(
+            category: "SIGN",
+            message: "aid=\(activity.id) type=\(activity.signType.rawValue) resp=\(String(result.prefix(80)))",
+            level: (result == "success" || result == "您已签到过了") ? .info : .warn
+        )
 
         if result == "success" {
             return ChaoxingSignOutcome(disposition: .accepted, message: "本次请求已获接受")

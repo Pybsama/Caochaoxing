@@ -26,12 +26,13 @@ object ChaoxingCourseService {
     internal suspend fun fetchCourses(
         endpoints: ChaoxingEndpoints,
         client: ChaoxingHttpClient,
-    ): List<ChaoxingCourse> {
+    ): List<ChaoxingCourse> = client.withConcurrentRefreshRetry { retryCtx ->
         var didReauthenticate = false
         var response = client.get(endpoints.courseListUrl)
         if (response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302) {
             didReauthenticate = true
-            ChaoxingAuthService.reLogin(endpoints, client)
+            retryCtx.didReLogin = true
+            ChaoxingAuthService.reLoginIfStale(endpoints, client, retryCtx.observedGeneration)
             response = client.get(endpoints.courseListUrl)
         }
         if (!response.isSuccessful) {
@@ -39,7 +40,7 @@ object ChaoxingCourseService {
         }
 
         try {
-            return parseCourseListJson(response.body)
+            return@withConcurrentRefreshRetry parseCourseListJson(response.body)
         } catch (e: CancellationException) {
             throw e
         } catch (e: ChaoxingError) {
@@ -47,12 +48,13 @@ object ChaoxingCourseService {
             // Session cookies may yield HTTP 200 with result=0 or an HTML login page; retry once after reLogin.
         }
 
-        ChaoxingAuthService.reLogin(endpoints, client)
+        retryCtx.didReLogin = true
+        ChaoxingAuthService.reLoginIfStale(endpoints, client, retryCtx.observedGeneration)
         val retryResponse = client.get(endpoints.courseListUrl)
         if (!retryResponse.isSuccessful) {
             throw ChaoxingError.NetworkError(statusCode = retryResponse.statusCode, message = "获取课程列表失败")
         }
-        return parseCourseListJson(retryResponse.body)
+        parseCourseListJson(retryResponse.body)
     }
 
     fun parseCourseListJson(data: ByteArray): List<ChaoxingCourse> =

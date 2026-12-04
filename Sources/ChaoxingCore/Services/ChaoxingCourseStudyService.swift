@@ -526,7 +526,8 @@ public enum ChaoxingCourseStudyService {
         courseId: Int64,
         classId: Int,
         chapterId: String,
-        cpi: Int64
+        cpi: Int64,
+        skipPassedMediaMetadata: Bool = false
     ) async throws -> ChaoxingChapterContent {
         var resolvedCpi = cpi
         if resolvedCpi <= 0 {
@@ -618,6 +619,9 @@ public enum ChaoxingCourseStudyService {
             for (idx, pair) in uniqueVideos.enumerated() {
                 group.addTask {
                     let task = pair.task
+                    if skipPassedMediaMetadata && task.isPassed {
+                        return (idx, task)
+                    }
                     if let status = try? await fetchVideoAssetStatus(client: client, objectId: task.objectId, fid: pair.fid) {
                         let updatedDuration = status.duration > 0 ? status.duration : task.duration
                         let updatedTask = ChaoxingVideoTask(
@@ -665,6 +669,9 @@ public enum ChaoxingCourseStudyService {
         async let enrichedLivesTask: [ChaoxingLiveTask] = withTaskGroup(of: (Int, ChaoxingLiveTask).self) { group in
             for (idx, live) in uniqueLives.enumerated() {
                 group.addTask {
+                    if skipPassedMediaMetadata && live.isPassed {
+                        return (idx, live)
+                    }
                     if let info = try? await fetchLiveInfo(client: client, task: live) {
                         let resolvedLiveId = info.resolvedLiveId.isEmpty ? live.liveId : info.resolvedLiveId
                         let baseUpdated = live.updating(
@@ -771,8 +778,8 @@ public enum ChaoxingCourseStudyService {
                 let attDuration = intValue(item["attDuration"]) ?? 0
                 let attDurationEnc = (item["attDurationEnc"] as? String) ?? ""
                 let videoFaceCaptureEnc = (item["videoFaceCaptureEnc"] as? String) ?? ""
-                let begins = intValue(item["begins"]) ?? 0
-                let ends = intValue(item["ends"]) ?? 0
+                let begins = intValue(item["begins"]) ?? intValue(property["begins"]) ?? 0
+                let ends = intValue(item["ends"]) ?? intValue(property["ends"]) ?? 0
                 let rt = doubleValue(item["rt"]) ?? doubleValue(property["rt"]) ?? 0.9
 
                 // Replicate Chaoxing `index.js` effective doublespeed precedence.
@@ -991,12 +998,19 @@ public enum ChaoxingCourseStudyService {
             if let status = boolValue(json["status"]) {
                 return status
             }
+            if let result = intValue(json["result"]) {
+                return result == 1
+            }
             if let msg = json["msg"] as? String, msg.lowercased().contains("ok") || msg.contains("成功") || msg.contains("已完成") {
                 return true
             }
         }
-        let body = String(data: data, encoding: .utf8) ?? ""
-        return body.contains("\"status\":true") || body.contains("ok")
+        let body = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return body.caseInsensitiveCompare("ok") == .orderedSame
+            || body.caseInsensitiveCompare("success") == .orderedSame
+            || body.contains("\"status\":true")
+            || body.contains("\"status\": true")
+            || body.range(of: #""msg"\s*:\s*"ok""#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     // MARK: - External Live Replay (`zhibo.chaoxing.com`)
@@ -1441,34 +1455,51 @@ public enum ChaoxingCourseStudyService {
         headers["Referer"] = task.dtype == "Audio" ? audioReferer : videoReferer
         headers["Content-Type"] = "application/json"
 
-        var (data, response) = try await client.get(url, headers: headers)
-        var bodyText = String(data: data, encoding: .utf8) ?? ""
+        return try await client.withConcurrentRefreshRetry { retryCtx in
+            var (data, response) = try await client.get(url, headers: headers)
+            var bodyText = String(data: data, encoding: .utf8) ?? ""
+            var parsedObj = (200..<300).contains(response.statusCode)
+                ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                : nil
 
-        // Retry once after reLogin ONLY on true auth expiry (`401`/`302`/`202` or login HTML), never on `403` rate-limit.
-        if response.statusCode == 401 || response.statusCode == 302 || response.statusCode == 202
-            || isLoginPage(data: data, response: response)
-            || ((200..<300).contains(response.statusCode) && !bodyText.contains("isPassed")) {
-            _ = try await ChaoxingAuthService.reLogin(client: client)
-            (data, response) = try await client.get(url, headers: headers)
-            bodyText = String(data: data, encoding: .utf8) ?? ""
-        }
-
-        if response.statusCode == 403 {
-            if let restSecondsStr = firstRegexGroup(pattern: #"\[restTime:(\d+)\]"#, in: bodyText),
-               let restSeconds = Int(restSecondsStr) {
-                let minutes = max(1, Int(ceil(Double(restSeconds) / 60.0)))
-                throw ChaoxingError.networkError(statusCode: 403, message: "本次学习时长已达上限，请休息 \(minutes) 分钟后继续 [restTime:\(restSeconds)]")
+            // Retry once after reLogin ONLY on true auth expiry (`401`/`302`/`202`, login HTML, or non-JSON body).
+            // Never trigger a reLogin storm on valid JSON API responses that merely omit `isPassed`.
+            if response.statusCode == 401 || response.statusCode == 302 || response.statusCode == 202
+                || isLoginPage(data: data, response: response)
+                || ((200..<300).contains(response.statusCode) && parsedObj == nil) {
+                retryCtx.didReLogin = true
+                _ = try await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)
+                (data, response) = try await client.get(url, headers: headers)
+                bodyText = String(data: data, encoding: .utf8) ?? ""
+                parsedObj = (200..<300).contains(response.statusCode)
+                    ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    : nil
             }
-            throw ChaoxingError.networkError(statusCode: 403, message: "视频日志被拒绝 (403): \(bodyText)")
-        }
-        guard (200..<300).contains(response.statusCode) else {
-            throw ChaoxingError.networkError(statusCode: response.statusCode, message: "视频进度上报失败 (\(response.statusCode))")
-        }
 
-        if let parsed = try? JSONDecoder().decode(ChaoxingVideoLogResponse.self, from: data) {
-            return parsed
+            if response.statusCode == 403 {
+                if let restSecondsStr = firstRegexGroup(pattern: #"\[restTime:(\d+)\]"#, in: bodyText),
+                   let restSeconds = Int(restSecondsStr) {
+                    let minutes = max(1, Int(ceil(Double(restSeconds) / 60.0)))
+                    throw ChaoxingError.networkError(statusCode: 403, message: "本次学习时长已达上限，请休息 \(minutes) 分钟后继续 [restTime:\(restSeconds)]")
+                }
+                throw ChaoxingError.networkError(statusCode: 403, message: "视频日志被拒绝 (403): \(bodyText)")
+            }
+            guard (200..<300).contains(response.statusCode) else {
+                throw ChaoxingError.networkError(statusCode: response.statusCode, message: "视频进度上报失败 (\(response.statusCode))")
+            }
+
+            if let parsed = try? JSONDecoder().decode(ChaoxingVideoLogResponse.self, from: data) {
+                return parsed
+            }
+            if parsedObj != nil {
+                return ChaoxingVideoLogResponse(
+                    isPassed: boolValue(parsedObj?["isPassed"]) ?? false,
+                    videoTimeLimit: boolValue(parsedObj?["videoTimeLimit"]) ?? false,
+                    hasJobLimit: boolValue(parsedObj?["hasJobLimit"]) ?? false
+                )
+            }
+            throw ChaoxingError.parseFailed("视频日志响应解析失败: \(bodyText.prefix(120))")
         }
-        throw ChaoxingError.parseFailed("视频日志响应解析失败: \(bodyText.prefix(120))")
     }
 
     // MARK: - Helpers
@@ -1488,16 +1519,19 @@ public enum ChaoxingCourseStudyService {
         headers: [String: String] = [:],
         reauthOnForbidden: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
-        var (data, response) = try await client.get(url, headers: headers)
-        let shouldReauth = response.statusCode == 401
-            || response.statusCode == 302
-            || (reauthOnForbidden && response.statusCode == 403)
-            || isLoginPage(data: data, response: response)
-        if shouldReauth {
-            _ = try await ChaoxingAuthService.reLogin(client: client)
-            (data, response) = try await client.get(url, headers: headers)
+        try await client.withConcurrentRefreshRetry { retryCtx in
+            var (data, response) = try await client.get(url, headers: headers)
+            let shouldReauth = response.statusCode == 401
+                || response.statusCode == 302
+                || (reauthOnForbidden && response.statusCode == 403)
+                || isLoginPage(data: data, response: response)
+            if shouldReauth {
+                retryCtx.didReLogin = true
+                _ = try await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)
+                (data, response) = try await client.get(url, headers: headers)
+            }
+            return (data, response)
         }
-        return (data, response)
     }
 
     private static func getHTMLWithReauth(
@@ -1617,7 +1651,12 @@ public enum ChaoxingCourseStudyService {
     }
 
     private static func formatRT(_ value: Double) -> String {
+        guard value.isFinite else { return "0.9" }
         if abs(value - 0.9) < 0.0001 { return "0.9" }
-        return String(format: "%.2g", value)
+        var s = String(format: "%.6f", value)
+        while s.contains(".") && (s.hasSuffix("0") || s.hasSuffix(".")) {
+            s.removeLast()
+        }
+        return (s.isEmpty || s == "-0") ? "0" : s
     }
 }

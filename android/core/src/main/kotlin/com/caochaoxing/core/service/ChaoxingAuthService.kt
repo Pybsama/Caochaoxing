@@ -208,8 +208,8 @@ object ChaoxingAuthService {
             if (password.isEmpty()) {
                 throw ChaoxingError.InvalidInput("密码不能为空")
             }
-            if (password.length !in 8..16) {
-                throw ChaoxingError.InvalidInput("密码位数应在 8-16 位之间")
+            if (password.length > 128) {
+                throw ChaoxingError.InvalidInput("密码长度不能超过 128 位")
             }
         }
 
@@ -252,6 +252,21 @@ object ChaoxingAuthService {
         client.reauthenticate {
             performReLogin(endpoints, client)
         }
+
+    /**
+     * Re-authenticates only if no sibling refresh has already updated [client] since [observedGeneration].
+     */
+    internal suspend fun reLoginIfStale(
+        endpoints: ChaoxingEndpoints,
+        client: ChaoxingHttpClient,
+        observedGeneration: Long,
+    ): ChaoxingAccountSession {
+        if (client.currentGeneration() != observedGeneration) {
+            client.awaitActiveRefreshIfAny()
+            return client.session
+        }
+        return reLogin(endpoints, client)
+    }
 
     private suspend fun performReLogin(
         endpoints: ChaoxingEndpoints,

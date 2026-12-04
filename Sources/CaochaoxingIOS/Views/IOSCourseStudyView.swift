@@ -390,7 +390,7 @@ struct IOSCourseStudyView: View {
 
     private var canShowPlaybackPage: Bool {
         pageIsVisible && scenePhase == .active && appState.selectedTab == 0 && previewItem == nil
-            && appState.deepLinkActivity == nil && appState.captchaChallenge == nil && appState.errorMessage == nil
+            && appState.deepLinkActivity == nil && appState.captchaChallenge == nil
     }
 
     private func updatePlaybackVisibility() {

@@ -23,6 +23,7 @@ import com.caochaoxing.core.network.ChaoxingHttpClient
 import com.caochaoxing.core.signer.ChaoxingSignExecutor
 import com.caochaoxing.core.signer.ChaoxingSignOutcome
 import com.caochaoxing.core.store.ChaoxingAppStateSnapshot
+import com.caochaoxing.core.store.ChaoxingAppStateSupport
 import com.caochaoxing.core.store.ChaoxingSignHistoryEntry
 import com.caochaoxing.core.store.PersistenceStore
 import kotlinx.coroutines.CancellationException
@@ -40,14 +41,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.SerializationException
-import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.URISyntaxException
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
@@ -117,6 +116,11 @@ class AndroidAppState(
 
     fun boundLocation(courseId: Long): ChaoxingLocationPreset? =
         _uiState.value.boundLocation(courseId)
+
+    fun courseIdByClassIdMap(): Map<Int, Long> =
+        _uiState.value.courses
+            .filter { it.classId != 0 && it.courseId != 0L }
+            .associate { it.classId to it.courseId }
 
     fun selectedAccounts(phones: Set<String>): List<ChaoxingAccountSession> =
         _uiState.value.accounts.filter { it.phoneNumber in phones }
@@ -597,7 +601,7 @@ class AndroidAppState(
         val (client, token, targets) = acquireSessionRequestLocked { current, _ ->
             radarRequestId = requestId
             val selected = if (current.starredCourseIds.isEmpty()) {
-                current.courses.take(MAX_UNSTARRED_RADAR_COURSES)
+                current.courses
             } else {
                 current.courses.filter { it.courseId in current.starredCourseIds }
             }
@@ -615,16 +619,19 @@ class AndroidAppState(
         } ?: return
 
         try {
+            val radarSemaphore = Semaphore(RADAR_SCAN_CONCURRENCY)
             val results = runCancellableSessionWork(WORK_KEY_RADAR) {
                 targets.map { course ->
                     async {
-                        try {
-                            ensureActive()
-                            Result.success(course to dependencies.fetchCourseActivities(client, course))
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Result.failure(e)
+                        radarSemaphore.withPermit {
+                            try {
+                                ensureActive()
+                                Result.success(course to dependencies.fetchCourseActivities(client, course))
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
                         }
                     }
                 }.awaitAll()
@@ -950,7 +957,7 @@ class AndroidAppState(
         if (!uri.scheme.equals("caochaoxing", ignoreCase = true)) return
 
         val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
-        val queryItems = parseQueryItemsStrict(uri.rawQuery)
+        val queryItems = ChaoxingAppStateSupport.parseQueryItemsStrict(uri.rawQuery)
         if (queryItems == null) {
             setErrorMessage("外部链接参数包含无效的百分比编码")
             return
@@ -1621,7 +1628,8 @@ class AndroidAppState(
             _uiState.value = current.copy(accounts = nextAccounts)
             next
         }
-        saveToDisk()
+        // Persist asynchronously so dynamic QR retries do not stall on disk encryption.
+        appScope.launch { saveToDisk() }
         return updated
     }
 
@@ -1844,80 +1852,14 @@ class AndroidAppState(
         }
     }
 
-    private fun parseQueryItemsStrict(rawQuery: String?): List<Pair<String, String?>>? {
-        if (rawQuery.isNullOrEmpty()) return emptyList()
-        val items = ArrayList<Pair<String, String?>>()
-        for (segment in rawQuery.split('&')) {
-            val eqIndex = segment.indexOf('=')
-            if (eqIndex < 0) {
-                val key = percentDecodeUtf8OrNull(segment) ?: return null
-                items.add(key to null)
-            } else {
-                val key = percentDecodeUtf8OrNull(segment.substring(0, eqIndex)) ?: return null
-                val value = percentDecodeUtf8OrNull(segment.substring(eqIndex + 1)) ?: return null
-                items.add(key to value)
-            }
-        }
-        return items
-    }
-
-    private fun percentDecodeUtf8OrNull(input: String): String? {
-        if ('%' !in input) return input
-        val out = StringBuilder(input.length)
-        val byteBuffer = ByteArrayOutputStream()
-        var index = 0
-        while (index < input.length) {
-            val ch = input[index]
-            if (ch == '%') {
-                if (index + 2 >= input.length) return null
-                val hi = hexNibble(input[index + 1])
-                val lo = hexNibble(input[index + 2])
-                if (hi < 0 || lo < 0) return null
-                byteBuffer.write((hi shl 4) or lo)
-                index += 3
-            } else {
-                if (byteBuffer.size() > 0) {
-                    val decoded = decodeStrictUtf8OrNull(byteBuffer.toByteArray()) ?: return null
-                    out.append(decoded)
-                    byteBuffer.reset()
-                }
-                out.append(ch)
-                index += 1
-            }
-        }
-        if (byteBuffer.size() > 0) {
-            val decoded = decodeStrictUtf8OrNull(byteBuffer.toByteArray()) ?: return null
-            out.append(decoded)
-        }
-        return out.toString()
-    }
-
-    private fun decodeStrictUtf8OrNull(bytes: ByteArray): String? = try {
-        Charsets.UTF_8
-            .newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-            .decode(ByteBuffer.wrap(bytes))
-            .toString()
-    } catch (_: CharacterCodingException) {
-        null
-    }
-
-    private fun hexNibble(ch: Char): Int = when (ch) {
-        in '0'..'9' -> ch - '0'
-        in 'a'..'f' -> ch - 'a' + 10
-        in 'A'..'F' -> ch - 'A' + 10
-        else -> -1
-    }
-
     companion object {
         const val TAB_COURSES: Int = 0
         const val TAB_GROUPS: Int = 1
         const val TAB_QR: Int = 2
         const val TAB_SETTINGS: Int = 3
 
-        private const val MAX_BACKUP_BYTES = 8 * 1024 * 1024
-        private const val MAX_UNSTARRED_RADAR_COURSES = 12
+        private const val MAX_BACKUP_BYTES = ChaoxingAppStateSupport.MAX_BACKUP_BYTES
+        private const val RADAR_SCAN_CONCURRENCY = ChaoxingAppStateSupport.RADAR_SCAN_CONCURRENCY
         private const val BLOCKED_PERSISTENCE_MUTATION_MESSAGE = "本地状态尚未成功读取，已阻止修改并覆盖原文件"
 
         private const val WORK_KEY_COURSES = "courses"

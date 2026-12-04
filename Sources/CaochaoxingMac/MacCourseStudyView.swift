@@ -1252,6 +1252,13 @@ struct MacCourseStudyView: View {
 
                 Spacer()
 
+                Button("复制诊断") {
+                    appState.copySanitizedDiagnosticsToClipboard()
+                }
+                .font(.caption)
+                .foregroundStyle(MacTheme.inkSecondary)
+                .buttonStyle(.plain)
+
                 if showLogDrawer && !appState.logs.isEmpty {
                     Button("清空") {
                         appState.logs.removeAll()

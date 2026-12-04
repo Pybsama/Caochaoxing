@@ -741,6 +741,15 @@ public final class IOSAppState {
         await saveToDisk()
     }
 
+    public func courseIdByClassIdMap() -> [Int: Int64] {
+        var map: [Int: Int64] = [:]
+        map.reserveCapacity(courses.count)
+        for c in courses where c.classId != 0 && c.courseId != 0 {
+            map[c.classId] = c.courseId
+        }
+        return map
+    }
+
     public func scanPendingActivities() async {
         guard let client = activeClient else { return }
         let token = sessionToken
@@ -748,7 +757,7 @@ public final class IOSAppState {
         radarRequest = request
         isScanningRadar = true
         defer { if radarRequest == request { isScanningRadar = false } }
-        let targets = starredCourseIds.isEmpty ? Array(courses.prefix(12)) : courses.filter { starredCourseIds.contains($0.courseId) }
+        let targets = starredCourseIds.isEmpty ? courses : courses.filter { starredCourseIds.contains($0.courseId) }
         guard !targets.isEmpty else {
             pendingRadarActivities = []
             statusMessage = "当前没有可扫描的课程"
@@ -758,23 +767,31 @@ public final class IOSAppState {
         var found: [ChaoxingSignActivity] = []
         var failures = 0
         var firstFailure: String?
-        await withTaskGroup(of: Result<[ChaoxingSignActivity], Error>.self) { group in
-            for course in targets {
-                group.addTask {
-                    do {
-                        try Task.checkCancellation()
-                        return .success(try await fetch(client, course))
-                    } catch { return .failure(error) }
+        let batchSize = 6
+        var offset = 0
+        while offset < targets.count {
+            let end = min(targets.count, offset + batchSize)
+            let slice = Array(targets[offset..<end])
+            await withTaskGroup(of: Result<[ChaoxingSignActivity], Error>.self) { group in
+                for course in slice {
+                    group.addTask {
+                        do {
+                            try Task.checkCancellation()
+                            return .success(try await fetch(client, course))
+                        } catch { return .failure(error) }
+                    }
+                }
+                for await result in group {
+                    switch result {
+                    case .success(let list): found.append(contentsOf: list.filter { $0.isAvailable && !$0.isAlreadySignedByStatus })
+                    case .failure(let error):
+                        failures += 1
+                        if firstFailure == nil { firstFailure = error.localizedDescription }
+                    }
                 }
             }
-            for await result in group {
-                switch result {
-                case .success(let list): found.append(contentsOf: list.filter { $0.isAvailable && !$0.isAlreadySignedByStatus })
-                case .failure(let error):
-                    failures += 1
-                    if firstFailure == nil { firstFailure = error.localizedDescription }
-                }
-            }
+            if Task.isCancelled || !isCurrent(token) || radarRequest != request { return }
+            offset = end
         }
         guard isCurrent(token), radarRequest == request, !Task.isCancelled else { return }
         if failures == targets.count {
@@ -1087,7 +1104,10 @@ public final class IOSAppState {
         updated.deviceCode = ChaoxingCrypto.randomizedDeviceCode()
         client.updateSession(updated)
         accounts[idx] = updated
-        await saveToDisk()
+        // Persist asynchronously so dynamic QR retries do not stall on disk I/O.
+        Task { @MainActor [weak self] in
+            await self?.saveToDisk()
+        }
         return updated
     }
 

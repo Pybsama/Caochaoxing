@@ -27,11 +27,24 @@ public enum ChaoxingActivityService {
             throw ChaoxingError.parseFailed("活动列表 URL 无效")
         }
 
-        let (data, response) = try await client.get(url)
-        guard (200..<300).contains(response.statusCode) else {
-            throw ChaoxingError.networkError(statusCode: response.statusCode, message: "获取课程活动失败")
+        return try await client.withConcurrentRefreshRetry { retryCtx in
+            var (data, response) = try await client.get(url)
+            let parsedRoot = (200..<300).contains(response.statusCode)
+                ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                : nil
+            let needsAuth = response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302
+                || ((200..<300).contains(response.statusCode) && (parsedRoot == nil || (parsedRoot?["result"] as? Bool) == false || parsedRoot?["data"] == nil))
+            if needsAuth {
+                retryCtx.didReLogin = true
+                if (try? await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)) != nil {
+                    (data, response) = try await client.get(url)
+                }
+            }
+            guard (200..<300).contains(response.statusCode) else {
+                throw ChaoxingError.networkError(statusCode: response.statusCode, message: "获取课程活动失败")
+            }
+            return try parseActivitiesJSON(data, course: course)
         }
-        return try parseActivitiesJSON(data, course: course)
     }
 
     public static func parseActivitiesJSON(_ data: Data, course: ChaoxingCourse) throws -> [ChaoxingSignActivity] {
@@ -97,7 +110,8 @@ public enum ChaoxingActivityService {
         client: ChaoxingHTTPClient,
         activeId: Int64,
         fallbackClassId: Int = 0,
-        fallbackCourseId: Int64 = 0
+        fallbackCourseId: Int64 = 0,
+        cachedCourseIdByClassId: [Int: Int64] = [:]
     ) async throws -> ChaoxingSignDetailMetadata {
         guard var components = URLComponents(string: signInfoBase) else {
             throw ChaoxingError.parseFailed("活动详情 URL 构建失败")
@@ -107,101 +121,118 @@ public enum ChaoxingActivityService {
             throw ChaoxingError.parseFailed("活动详情 URL 无效")
         }
 
-        var (data, response) = try await client.get(url)
-        var root = (200..<300).contains(response.statusCode)
-            ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
-            : nil
-        var info = (root?["result"] as? Bool) != false ? (root?["data"] as? [String: Any]) : nil
-        let needsReLogin = response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302
-            || ((200..<300).contains(response.statusCode) && (root == nil || (root?["result"] as? Bool) == false || info == nil))
-        if needsReLogin {
-            if (try? await ChaoxingAuthService.reLogin(client: client)) != nil {
-                (data, response) = try await client.get(url)
-                root = (200..<300).contains(response.statusCode)
-                    ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
-                    : nil
-                info = (root?["result"] as? Bool) != false ? (root?["data"] as? [String: Any]) : nil
+        return try await client.withConcurrentRefreshRetry { retryCtx in
+            var (data, response) = try await client.get(url)
+            var root = (200..<300).contains(response.statusCode)
+                ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                : nil
+            var info = (root?["result"] as? Bool) != false ? (root?["data"] as? [String: Any]) : nil
+            let needsReLogin = response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302
+                || ((200..<300).contains(response.statusCode) && (root == nil || (root?["result"] as? Bool) == false || info == nil))
+            if needsReLogin {
+                retryCtx.didReLogin = true
+                if (try? await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)) != nil {
+                    (data, response) = try await client.get(url)
+                    root = (200..<300).contains(response.statusCode)
+                        ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                        : nil
+                    info = (root?["result"] as? Bool) != false ? (root?["data"] as? [String: Any]) : nil
+                }
             }
+            guard (200..<300).contains(response.statusCode) else {
+                throw ChaoxingError.networkError(statusCode: response.statusCode, message: "获取签到详情失败")
+            }
+            guard let info,
+                  info["otherId"] is NSNumber || info["otherId"] is String else {
+                throw ChaoxingError.parseFailed("获取签到活动信息失败")
+            }
+
+            let otherIdStr = (info["otherId"] as? NSNumber)?.stringValue ?? (info["otherId"] as? String) ?? ""
+            guard !otherIdStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ChaoxingError.parseFailed("签到详情缺少活动类型")
+            }
+            let signType = ChaoxingSignType(otherId: otherIdStr)
+            let title = (info["name"] as? String) ?? (info["title"] as? String) ?? signType.displayName
+            let classId = parseInt(info["clazzid"]) ?? parseInt(info["clazzId"]) ?? fallbackClassId
+            var courseId = parseInt64(info["courseId"]) ?? parseInt64(info["courseid"]) ?? fallbackCourseId
+            if courseId == 0 && classId != 0 {
+                if let cached = cachedCourseIdByClassId[classId] {
+                    courseId = cached
+                } else {
+                    courseId = await ChaoxingCourseService.getCourseIdFromClassId(client: client, classId: classId) ?? 0
+                }
+            }
+
+            let isCaptcha = parseBoolFlag(info["ifNeedVCode"])
+            let isFace = parseBoolFlag(info["openCheckFaceFlag"])
+            let isPosition = parseBoolFlag(info["ifopenAddress"])
+            let isPhoto = parseBoolFlag(info["ifphoto"])
+            let isRefreshQRCode = parseBoolFlag(info["ifrefreshewm"])
+            let numberCount = parseInt(info["numberCount"])
+
+            let targetLat = parseDouble(info["locationLatitude"])
+            let targetLon = parseDouble(info["locationLongitude"])
+            let rangeMeters = parseInt(info["locationRange"])
+            let targetLocation: ChaoxingLocationTarget? = (targetLat != nil || targetLon != nil || rangeMeters != nil)
+                ? ChaoxingLocationTarget(latitude: targetLat, longitude: targetLon, rangeMeters: rangeMeters)
+                : nil
+
+            let signInId = parseInt64(info["signInId"])
+            let signOutId = parseInt64(info["signOutId"])
+            let rawSignOutTs = parseInt64(info["signOutPublishTimeStamp"])
+            let signOutPublishTimeMs = (rawSignOutTs == nil || rawSignOutTs == -1 || rawSignOutTs == noSignOffEvent)
+                ? nil
+                : rawSignOutTs
+
+            let signOutInfo = ChaoxingSignOutInfo(
+                signInId: signInId,
+                signOutId: signOutId,
+                signOutPublishTimeMs: signOutPublishTimeMs,
+                classId: classId,
+                courseId: courseId
+            )
+
+            return ChaoxingSignDetailMetadata(
+                activeId: activeId,
+                signType: signType,
+                title: title,
+                isCaptchaRequired: isCaptcha,
+                isFaceRequired: isFace,
+                isPositionRequired: isPosition,
+                isPhotoRequired: isPhoto,
+                isRefreshQRCode: isRefreshQRCode,
+                numberCount: numberCount,
+                targetLocation: targetLocation,
+                signOutInfo: signOutInfo
+            )
         }
-        guard (200..<300).contains(response.statusCode) else {
-            throw ChaoxingError.networkError(statusCode: response.statusCode, message: "获取签到详情失败")
-        }
-        guard let info,
-              info["otherId"] is NSNumber || info["otherId"] is String else {
-            throw ChaoxingError.parseFailed("获取签到活动信息失败")
-        }
-
-        let otherIdStr = (info["otherId"] as? NSNumber)?.stringValue ?? (info["otherId"] as? String) ?? ""
-        guard !otherIdStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ChaoxingError.parseFailed("签到详情缺少活动类型")
-        }
-        let signType = ChaoxingSignType(otherId: otherIdStr)
-        let title = (info["name"] as? String) ?? (info["title"] as? String) ?? signType.displayName
-        let classId = parseInt(info["clazzid"]) ?? parseInt(info["clazzId"]) ?? fallbackClassId
-        var courseId = parseInt64(info["courseId"]) ?? parseInt64(info["courseid"]) ?? fallbackCourseId
-        if courseId == 0 && classId != 0 {
-            courseId = await ChaoxingCourseService.getCourseIdFromClassId(client: client, classId: classId) ?? 0
-        }
-
-        let isCaptcha = parseBoolFlag(info["ifNeedVCode"])
-        let isFace = parseBoolFlag(info["openCheckFaceFlag"])
-        let isPosition = parseBoolFlag(info["ifopenAddress"])
-        let isPhoto = parseBoolFlag(info["ifphoto"])
-        let isRefreshQRCode = parseBoolFlag(info["ifrefreshewm"])
-        let numberCount = parseInt(info["numberCount"])
-
-        let targetLat = parseDouble(info["locationLatitude"])
-        let targetLon = parseDouble(info["locationLongitude"])
-        let rangeMeters = parseInt(info["locationRange"])
-        let targetLocation: ChaoxingLocationTarget? = (targetLat != nil || targetLon != nil || rangeMeters != nil)
-            ? ChaoxingLocationTarget(latitude: targetLat, longitude: targetLon, rangeMeters: rangeMeters)
-            : nil
-
-        let signInId = parseInt64(info["signInId"])
-        let signOutId = parseInt64(info["signOutId"])
-        let rawSignOutTs = parseInt64(info["signOutPublishTimeStamp"])
-        let signOutPublishTimeMs = (rawSignOutTs == nil || rawSignOutTs == -1 || rawSignOutTs == noSignOffEvent)
-            ? nil
-            : rawSignOutTs
-
-        let signOutInfo = ChaoxingSignOutInfo(
-            signInId: signInId,
-            signOutId: signOutId,
-            signOutPublishTimeMs: signOutPublishTimeMs,
-            classId: classId,
-            courseId: courseId
-        )
-
-        return ChaoxingSignDetailMetadata(
-            activeId: activeId,
-            signType: signType,
-            title: title,
-            isCaptchaRequired: isCaptcha,
-            isFaceRequired: isFace,
-            isPositionRequired: isPosition,
-            isPhotoRequired: isPhoto,
-            isRefreshQRCode: isRefreshQRCode,
-            numberCount: numberCount,
-            targetLocation: targetLocation,
-            signOutInfo: signOutInfo
-        )
     }
 
     public static func buildActivityFromQRCode(
         client: ChaoxingHTTPClient,
-        qrResult: ChaoxingQRCodeParseResult
+        qrResult: ChaoxingQRCodeParseResult,
+        cachedCourseIdByClassId: [Int: Int64] = [:]
     ) async throws -> ChaoxingSignActivity {
-        try await buildActivityAndDetailFromQRCode(client: client, qrResult: qrResult).0
+        try await buildActivityAndDetailFromQRCode(
+            client: client,
+            qrResult: qrResult,
+            cachedCourseIdByClassId: cachedCourseIdByClassId
+        ).0
     }
 
     public static func buildActivityAndDetailFromQRCode(
         client: ChaoxingHTTPClient,
-        qrResult: ChaoxingQRCodeParseResult
+        qrResult: ChaoxingQRCodeParseResult,
+        cachedCourseIdByClassId: [Int: Int64] = [:]
     ) async throws -> (ChaoxingSignActivity, ChaoxingSignDetailMetadata) {
         guard let aid = qrResult.aid else {
             throw ChaoxingError.qrCodeParseFailed("二维码中未包含签到活动 ID")
         }
-        let detail = try await fetchSignDetail(client: client, activeId: aid)
+        let detail = try await fetchSignDetail(
+            client: client,
+            activeId: aid,
+            cachedCourseIdByClassId: cachedCourseIdByClassId
+        )
         let activity = ChaoxingSignActivity(
             id: aid,
             startTimeMs: nil,

@@ -14,28 +14,32 @@ public enum ChaoxingCourseService {
     private static let defaultCourseCover = "https://p.ananas.chaoxing.com/star3/270_160c/669ca80d6a0c5f74835bb936a41aabca.jpg"
 
     public static func fetchCourses(client: ChaoxingHTTPClient) async throws -> [ChaoxingCourse] {
-        var didReauthenticate = false
-        var (data, response) = try await client.get(courseListURL)
-        if response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302 {
-            didReauthenticate = true
-            _ = try await ChaoxingAuthService.reLogin(client: client)
-            (data, response) = try await client.get(courseListURL)
-        }
-        guard (200..<300).contains(response.statusCode) else {
-            throw ChaoxingError.networkError(statusCode: response.statusCode, message: "获取课程列表失败")
-        }
+        try await client.withConcurrentRefreshRetry { retryCtx in
+            var didReauthenticate = false
+            var (data, response) = try await client.get(courseListURL)
+            if response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302 {
+                didReauthenticate = true
+                retryCtx.didReLogin = true
+                _ = try await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)
+                (data, response) = try await client.get(courseListURL)
+            }
+            guard (200..<300).contains(response.statusCode) else {
+                throw ChaoxingError.networkError(statusCode: response.statusCode, message: "获取课程列表失败")
+            }
 
-        if let parsed = try? parseCourseListJSON(data) {
-            return parsed
-        }
+            if let parsed = try? parseCourseListJSON(data) {
+                return parsed
+            }
 
-        if didReauthenticate { return try parseCourseListJSON(data) }
-        _ = try await ChaoxingAuthService.reLogin(client: client)
-        let (retryData, retryResponse) = try await client.get(courseListURL)
-        guard (200..<300).contains(retryResponse.statusCode) else {
-            throw ChaoxingError.networkError(statusCode: retryResponse.statusCode, message: "获取课程列表失败")
+            if didReauthenticate { return try parseCourseListJSON(data) }
+            retryCtx.didReLogin = true
+            _ = try await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)
+            let (retryData, retryResponse) = try await client.get(courseListURL)
+            guard (200..<300).contains(retryResponse.statusCode) else {
+                throw ChaoxingError.networkError(statusCode: retryResponse.statusCode, message: "获取课程列表失败")
+            }
+            return try parseCourseListJSON(retryData)
         }
-        return try parseCourseListJSON(retryData)
     }
 
     public static func parseCourseListJSON(_ data: Data) throws -> [ChaoxingCourse] {

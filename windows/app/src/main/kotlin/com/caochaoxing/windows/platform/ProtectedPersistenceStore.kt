@@ -20,6 +20,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 
 /**
  * Abstraction for platform-backed byte protection (Windows DPAPI on Windows, injectable in tests).
@@ -61,6 +62,7 @@ class ProtectedPersistenceStore(
     private val backend: DataProtectionBackend = WindowsDpapiBackend,
 ) : PersistenceStore {
     private var lastSnapshot: ChaoxingAppStateSnapshot? = null
+    private var lastVerifiedDigest: ByteArray? = null
 
     val storageDescription: String
         get() = "${backend.label} · ${encryptedFile.absolutePath}"
@@ -70,6 +72,19 @@ class ProtectedPersistenceStore(
     }
 
     override suspend fun save(snapshot: ChaoxingAppStateSnapshot) = withStoreLock {
+        val path = encryptedFile.toPath().toAbsolutePath()
+        val expectedDigest = lastVerifiedDigest
+        val diskUnchanged = expectedDigest != null &&
+            Files.exists(path, LinkOption.NOFOLLOW_LINKS) &&
+            !Files.isDirectory(path) &&
+            sha256(Files.readAllBytes(path)).contentEquals(expectedDigest)
+        if (diskUnchanged) {
+            if (lastSnapshot != snapshot) {
+                writeUnlocked(snapshot)
+            }
+            lastSnapshot = snapshot
+            return@withStoreLock
+        }
         val current = loadUnlocked()
         if (current != snapshot && lastSnapshot != null && current != lastSnapshot) {
             throw IOException("另一个窗口已修改本地数据。请重新打开客户端后再试。")
@@ -101,7 +116,9 @@ class ProtectedPersistenceStore(
         }
         if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
             val raw = Files.readAllBytes(path)
-            return decodeProtectedBytes(raw)
+            val decoded = decodeProtectedBytes(raw)
+            lastVerifiedDigest = sha256(raw)
+            return decoded
         }
 
         // One-time migration from legacy plaintext state.json if present.
@@ -153,7 +170,7 @@ class ProtectedPersistenceStore(
             ?: throw IOException("无法解析父目录: $targetPath")
         Files.createDirectories(parentDir)
 
-        val plaintext = snapshot.encodedBackupData(includeAccounts = true)
+        val plaintext = snapshot.encodedCompactStorageData()
         val ciphertext = backend.protect(plaintext)
         val envelope = ByteArray(MAGIC_HEADER.size + ciphertext.size)
         MAGIC_HEADER.copyInto(envelope, destinationOffset = 0)
@@ -163,10 +180,14 @@ class ProtectedPersistenceStore(
         try {
             Files.write(tempPath, envelope)
             moveWithWindowsRetry(tempPath, targetPath)
+            lastVerifiedDigest = sha256(envelope)
         } finally {
             runCatching { Files.deleteIfExists(tempPath) }
         }
     }
+
+    private fun sha256(bytes: ByteArray): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
 
     /**
      * Performs atomic replacement with short backoff retries for transient Windows file locks

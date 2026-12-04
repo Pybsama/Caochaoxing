@@ -244,7 +244,11 @@ class StandaloneQrViewModel(
         _state.update { it.copy(isResolving = true) }
         resolveJob = viewModelScope.launch {
             try {
-                val (activity, detail) = ChaoxingActivityService.buildActivityAndDetailFromQrCode(client, payload)
+                val (activity, detail) = ChaoxingActivityService.buildActivityAndDetailFromQrCode(
+                    client = client,
+                    qrResult = payload,
+                    cachedCourseIdByClassId = appState.courseIdByClassIdMap(),
+                )
                 ensureActive()
                 appState.checkSession(token)
                 if (resolveRequestId != requestId || _state.value.rawQrText != raw) {

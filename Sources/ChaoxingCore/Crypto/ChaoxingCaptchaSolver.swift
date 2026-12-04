@@ -5,10 +5,14 @@ import Foundation
 import CoreGraphics
 import ImageIO
 
-/// 滑块验证码自动定位工具（对应 Issue #204：纯端侧无依赖边缘匹配）
-/// 通过提取缺口图的 Alpha 轮廓边缘并与背景图的灰度梯度进行水平互相关匹配，
-/// 自动估算滑块所需的 xPosition。
+/// High-speed pure on-device slider captcha solver using exact branch-and-bound over
+/// 4x4 separable max-pooled integer luminance gradients (`|gx| + |gy|`), aligned with Kotlin.
 public enum ChaoxingCaptchaSolver {
+    private static let tileSize = 4
+    private static let peakExclusionRadius = 2
+    private static let maxEdgeSamples = 2_048
+    private static let maxSearchBudget = 12_000_000
+
     public static func estimateXPosition(shadeImageData: Data, cutoutImageData: Data) -> Int? {
         guard let shadeCG = decodeCGImage(from: shadeImageData),
               let cutoutCG = decodeCGImage(from: cutoutImageData) else {
@@ -29,82 +33,240 @@ public enum ChaoxingCaptchaSolver {
             return nil
         }
 
-        // 1. 提取背景图灰度与水平/垂直梯度幅值
-        var bgGrad = [Float](repeating: 0, count: bgW * bgH)
-        func bgGray(_ x: Int, _ y: Int) -> Float {
-            let i = (y * bgW + x) * 4
-            return 0.299 * Float(bgPixels[i]) + 0.587 * Float(bgPixels[i + 1]) + 0.114 * Float(bgPixels[i + 2])
-        }
-        for y in 1..<(bgH - 1) {
-            for x in 1..<(bgW - 1) {
-                let gx = abs(bgGray(x + 1, y) - bgGray(x - 1, y))
-                let gy = abs(bgGray(x, y + 1) - bgGray(x, y - 1))
-                bgGrad[y * bgW + x] = gx + gy
+        // 1. Extract cutout alpha boundary pixels (including 1px border on tightly-cropped pieces
+        //    as long as the cutout actually contains transparent pixels).
+        let cutCount = cutW * cutH
+        var hasTransparent = false
+        for i in 0..<cutCount {
+            if cutPixels[i * 4 + 3] < 128 {
+                hasTransparent = true
+                break
             }
         }
+        guard hasTransparent else { return nil }
 
-        // 2. 提取缺口图的非透明轮廓（Alpha 边界像素）及边界内侧梯度
-        struct EdgeSample {
-            let dx: Int
-            let dy: Int
-            let weight: Float
-        }
-        var samples: [EdgeSample] = []
-        samples.reserveCapacity(cutW * 4)
+        var sampleOffsets: [Int] = []
+        sampleOffsets.reserveCapacity(min(maxEdgeSamples, (cutW + cutH) * 4))
 
-        func cutAlpha(_ x: Int, _ y: Int) -> UInt8 {
-            cutPixels[(y * cutW + x) * 4 + 3]
-        }
-
-        for y in 1..<(cutH - 1) {
-            for x in 1..<(cutW - 1) {
-                let a = cutAlpha(x, y)
-                if a < 128 { continue }
-                let isBoundary = cutAlpha(x - 1, y) < 128
-                    || cutAlpha(x + 1, y) < 128
-                    || cutAlpha(x, y - 1) < 128
-                    || cutAlpha(x, y + 1) < 128
+        for y in 0..<cutH {
+            let rowStart = y * cutW
+            let bgRowStart = y * bgW
+            let onVerticalEdge = (y == 0 || y == cutH - 1)
+            for x in 0..<cutW {
+                let idx = rowStart + x
+                if cutPixels[idx * 4 + 3] < 128 { continue }
+                let isBoundary = onVerticalEdge
+                    || x == 0
+                    || x == cutW - 1
+                    || cutPixels[(idx - 1) * 4 + 3] < 128
+                    || cutPixels[(idx + 1) * 4 + 3] < 128
+                    || cutPixels[(idx - cutW) * 4 + 3] < 128
+                    || cutPixels[(idx + cutW) * 4 + 3] < 128
                 if isBoundary {
-                    samples.append(EdgeSample(dx: x, dy: y, weight: 1.0))
+                    if sampleOffsets.count >= maxEdgeSamples { return nil }
+                    sampleOffsets.append(bgRowStart + x)
                 }
             }
         }
 
-        guard !samples.isEmpty else { return nil }
+        let sampleCount = sampleOffsets.count
+        guard sampleCount > 0 else { return nil }
 
-        // 3. 在背景图上滑动窗口寻找最佳匹配位置
-        // 滑块通常位于 x >= 20 之后，跳过最左侧起始区域以降低干扰
         let minX = min(20, max(0, bgW - cutW - 1))
         let maxX = bgW - cutW
         let maxY = bgH - cutH
 
-        // Bound both image memory and matching work. Fall back to manual input when
-        // a challenge exceeds the supported search budget instead of freezing the UI.
         let candidates = (maxX - minX + 1) * (maxY + 1)
-        guard samples.count <= 2_048, candidates <= 12_000_000 / samples.count else { return nil }
-        var bestScoreByX = [Float](repeating: 0, count: maxX + 1)
-        var bestScore: Float = -1
-        var bestX = minX
+        guard candidates <= maxSearchBudget / sampleCount else { return nil }
 
-        // y 方向通常较小或固定，步长 1 精确扫描
-        for y0 in 0...maxY {
-            if Task.isCancelled { return nil }
-            for x0 in minX...maxX {
-                var score: Float = 0
-                for s in samples {
-                    score += bgGrad[(y0 + s.dy) * bgW + (x0 + s.dx)] * s.weight
-                }
-                bestScoreByX[x0] = max(bestScoreByX[x0], score)
-                if score > bestScore {
-                    bestScore = score
-                    bestX = x0
+        // 2. Fixed-point integer luminance `(77*R + 150*G + 29*B) >> 8` and `|gx| + |gy|` (cached once per pixel).
+        let totalBg = bgW * bgH
+        var bgGray = [Int32](repeating: 0, count: totalBg)
+        bgPixels.withUnsafeBufferPointer { px in
+            for i in 0..<totalBg {
+                let p = i * 4
+                bgGray[i] = (77 * Int32(px[p]) + 150 * Int32(px[p + 1]) + 29 * Int32(px[p + 2])) >> 8
+            }
+        }
+
+        var bgGrad = [Int32](repeating: 0, count: totalBg)
+        bgGray.withUnsafeBufferPointer { gray in
+            bgGrad.withUnsafeMutableBufferPointer { grad in
+                for y in 1..<(bgH - 1) {
+                    let rowOffset = y * bgW
+                    for x in 1..<(bgW - 1) {
+                        let idx = rowOffset + x
+                        grad[idx] = abs(gray[idx + 1] - gray[idx - 1]) + abs(gray[idx + bgW] - gray[idx - bgW])
+                    }
                 }
             }
         }
 
+        var bestScoreByX = [Int32](repeating: 0, count: maxX + 1)
+        var bestScore: Int32 = -1
+        var bestX = minX
+
+        // Fast 1D path for full-height strips or tiny spans.
+        if maxY < tileSize || (maxX - minX) < tileSize {
+            let cancelled = bgGrad.withUnsafeBufferPointer { grad -> Bool in
+                sampleOffsets.withUnsafeBufferPointer { offsets -> Bool in
+                    for y0 in 0...maxY {
+                        if Task.isCancelled { return true }
+                        let yBase = y0 * bgW
+                        for x0 in minX...maxX {
+                            let base = yBase + x0
+                            var score: Int32 = 0
+                            for i in 0..<sampleCount {
+                                score &+= grad[base + offsets[i]]
+                            }
+                            if score > bestScoreByX[x0] { bestScoreByX[x0] = score }
+                            if score > bestScore {
+                                bestScore = score
+                                bestX = x0
+                            }
+                        }
+                    }
+                    return false
+                }
+            }
+            if cancelled { return nil }
+            return finalizePeak(bestScore: bestScore, bestX: bestX, minX: minX, maxX: maxX, bestScoreByX: bestScoreByX)
+        }
+
+        // 3. Separable 4x4 forward max-pooling for exact admissible tile upper bounds.
+        var horizMax = [Int32](repeating: 0, count: totalBg)
+        bgGrad.withUnsafeBufferPointer { grad in
+            horizMax.withUnsafeMutableBufferPointer { hMax in
+                for y in 0..<bgH {
+                    let rowOffset = y * bgW
+                    for x in 0..<bgW {
+                        let endX = min(bgW - 1, x + tileSize - 1)
+                        var m = grad[rowOffset + x]
+                        if x + 1 <= endX {
+                            for k in (x + 1)...endX {
+                                let v = grad[rowOffset + k]
+                                if v > m { m = v }
+                            }
+                        }
+                        hMax[rowOffset + x] = m
+                    }
+                }
+            }
+        }
+
+        var blockMax = [Int32](repeating: 0, count: totalBg)
+        horizMax.withUnsafeBufferPointer { hMax in
+            blockMax.withUnsafeMutableBufferPointer { bMax in
+                for y in 0..<bgH {
+                    let rowOffset = y * bgW
+                    let endY = min(bgH - 1, y + tileSize - 1)
+                    for x in 0..<bgW {
+                        var m = hMax[rowOffset + x]
+                        if y + 1 <= endY {
+                            for k in (y + 1)...endY {
+                                let v = hMax[k * bgW + x]
+                                if v > m { m = v }
+                            }
+                        }
+                        bMax[rowOffset + x] = m
+                    }
+                }
+            }
+        }
+
+        let tilesX = ((maxX - minX) / tileSize) + 1
+        let tilesY = (maxY / tileSize) + 1
+        let tileCount = tilesX * tilesY
+        var tilePacked = [UInt64](repeating: 0, count: tileCount)
+
+        let cancelledCoarse = blockMax.withUnsafeBufferPointer { bMax -> Bool in
+            sampleOffsets.withUnsafeBufferPointer { offsets -> Bool in
+                var tIdx = 0
+                for ty in 0..<tilesY {
+                    if Task.isCancelled { return true }
+                    let by = ty * tileSize
+                    let yBase = by * bgW
+                    for tx in 0..<tilesX {
+                        let bx = minX + tx * tileSize
+                        let base = yBase + bx
+                        var ub: Int32 = 0
+                        for i in 0..<sampleCount {
+                            ub &+= bMax[base + offsets[i]]
+                        }
+                        tilePacked[tIdx] = (UInt64(UInt32(bitPattern: max(0, ub))) << 32) | UInt64(UInt32(tIdx))
+                        tIdx += 1
+                    }
+                }
+                return false
+            }
+        }
+        if cancelledCoarse { return nil }
+
+        tilePacked.sort()
+
+        let cancelledFine = bgGrad.withUnsafeBufferPointer { grad -> Bool in
+            sampleOffsets.withUnsafeBufferPointer { offsets -> Bool in
+                for k in stride(from: tileCount - 1, through: 0, by: -1) {
+                    if Task.isCancelled { return true }
+                    let packed = tilePacked[k]
+                    let ub = Int32(packed >> 32)
+                    if ub <= 0 { break }
+                    if bestScore > 0 && Int64(ub) * 101 < Int64(bestScore) * 100 {
+                        break
+                    }
+
+                    let linearTile = Int(packed & 0xFFFF_FFFF)
+                    let ty = linearTile / tilesX
+                    let tx = linearTile - ty * tilesX
+                    let by = ty * tileSize
+                    let bx = minX + tx * tileSize
+                    let endY = min(maxY, by + tileSize - 1)
+                    let endX = min(maxX, bx + tileSize - 1)
+
+                    if bestScore > 0 && ub <= bestScore
+                        && abs(bx - bestX) <= peakExclusionRadius
+                        && abs(endX - bestX) <= peakExclusionRadius {
+                        continue
+                    }
+
+                    for y0 in by...endY {
+                        let yBase = y0 * bgW
+                        for x0 in bx...endX {
+                            let base = yBase + x0
+                            var score: Int32 = 0
+                            for i in 0..<sampleCount {
+                                score &+= grad[base + offsets[i]]
+                            }
+                            if score > bestScoreByX[x0] { bestScoreByX[x0] = score }
+                            if score > bestScore {
+                                bestScore = score
+                                bestX = x0
+                            }
+                        }
+                    }
+                }
+                return false
+            }
+        }
+        if cancelledFine { return nil }
+
+        return finalizePeak(bestScore: bestScore, bestX: bestX, minX: minX, maxX: maxX, bestScoreByX: bestScoreByX)
+    }
+
+    private static func finalizePeak(
+        bestScore: Int32,
+        bestX: Int,
+        minX: Int,
+        maxX: Int,
+        bestScoreByX: [Int32]
+    ) -> Int? {
         guard bestScore > 0 else { return nil }
-        let alternative = (minX...maxX).filter { abs($0 - bestX) > 2 }.map { bestScoreByX[$0] }.max() ?? 0
-        guard bestScore > alternative * 1.01 else { return nil }
+        var alternative: Int32 = 0
+        for x in minX...maxX where abs(x - bestX) > peakExclusionRadius {
+            let candidate = bestScoreByX[x]
+            if candidate > alternative { alternative = candidate }
+        }
+        guard Int64(bestScore) * 100 > Int64(alternative) * 101 else { return nil }
         return bestX
     }
 

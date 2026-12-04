@@ -22,6 +22,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.time.Instant
 
 val ChaoxingSnapshotJson: Json = Json {
@@ -29,6 +30,13 @@ val ChaoxingSnapshotJson: Json = Json {
     encodeDefaults = true
     coerceInputValues = true
     prettyPrint = true
+}
+
+val ChaoxingCompactSnapshotJson: Json = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+    coerceInputValues = true
+    prettyPrint = false
 }
 
 @Serializable
@@ -75,6 +83,10 @@ data class ChaoxingAppStateSnapshot(
     fun encodedBackupData(includeAccounts: Boolean): ByteArray =
         encodedBackupJson(includeAccounts).toByteArray(Charsets.UTF_8)
 
+    fun encodedCompactStorageData(): ByteArray =
+        ChaoxingCompactSnapshotJson.encodeToString(ChaoxingAppStateSnapshot.serializer(), this)
+            .toByteArray(Charsets.UTF_8)
+
     companion object {
         fun decodedBackupJson(raw: String): ChaoxingAppStateSnapshot =
             ChaoxingSnapshotJson.decodeFromString(ChaoxingAppStateSnapshot.serializer(), raw)
@@ -99,6 +111,7 @@ class FilePersistenceStore(
     private val stateFile: File,
 ) : PersistenceStore {
     private val mutex = Mutex()
+    private var lastVerifiedDigest: ByteArray? = null
 
     override suspend fun load(): ChaoxingAppStateSnapshot = mutex.withLock {
         withContext(Dispatchers.IO) {
@@ -126,10 +139,13 @@ class FilePersistenceStore(
             throw IOException("State path is a directory: $path")
         }
         if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            lastVerifiedDigest = null
             return ChaoxingAppStateSnapshot()
         }
         val bytes = Files.readAllBytes(path)
-        return ChaoxingAppStateSnapshot.decodedBackupData(bytes)
+        val decoded = ChaoxingAppStateSnapshot.decodedBackupData(bytes)
+        lastVerifiedDigest = sha256(bytes)
+        return decoded
     }
 
     private fun saveUnlocked(snapshot: ChaoxingAppStateSnapshot) {
@@ -140,7 +156,10 @@ class FilePersistenceStore(
         // Do not turn a failed decode into silent destruction of the existing state file.
         if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
             val existingBytes = Files.readAllBytes(path)
-            ChaoxingAppStateSnapshot.decodedBackupData(existingBytes)
+            val expectedDigest = lastVerifiedDigest
+            if (expectedDigest == null || !sha256(existingBytes).contentEquals(expectedDigest)) {
+                ChaoxingAppStateSnapshot.decodedBackupData(existingBytes)
+            }
         }
         writeUnlocked(snapshot)
     }
@@ -167,7 +186,7 @@ class FilePersistenceStore(
         val parentDir = targetPath.parent
             ?: throw IOException("Cannot resolve parent directory for $targetPath")
         Files.createDirectories(parentDir)
-        val bytes = snapshot.encodedBackupData(includeAccounts = true)
+        val bytes = snapshot.encodedCompactStorageData()
         val tempPath = Files.createTempFile(parentDir, ".${targetPath.fileName}.", ".tmp")
         try {
             Files.write(tempPath, bytes)
@@ -185,6 +204,7 @@ class FilePersistenceStore(
                     StandardCopyOption.REPLACE_EXISTING,
                 )
             }
+            lastVerifiedDigest = sha256(bytes)
         } finally {
             try {
                 Files.deleteIfExists(tempPath)
@@ -193,4 +213,7 @@ class FilePersistenceStore(
             }
         }
     }
+
+    private fun sha256(bytes: ByteArray): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
 }

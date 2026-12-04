@@ -22,6 +22,7 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.InvalidAlgorithmParameterException
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -92,6 +93,8 @@ class EncryptedFilePersistenceStore internal constructor(
     )
 
     private val mutex = Mutex()
+    private var cachedSecretKey: SecretKey? = null
+    private var lastVerifiedDigest: ByteArray? = null
 
     override suspend fun load(): ChaoxingAppStateSnapshot = mutex.withLock {
         withContext(Dispatchers.IO) {
@@ -118,7 +121,10 @@ class EncryptedFilePersistenceStore internal constructor(
         val legacyPath = resolveNonDirectoryPath(legacyPlaintextFile)
 
         if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-            return readAndDecryptUnlocked(targetPath)
+            val encryptedBytes = Files.readAllBytes(targetPath)
+            val decoded = decryptBytesUnlocked(encryptedBytes)
+            lastVerifiedDigest = sha256(encryptedBytes)
+            return decoded
         }
         if (Files.exists(legacyPath, LinkOption.NOFOLLOW_LINKS)) {
             val migrated = readPlaintextSnapshot(legacyPath)
@@ -126,6 +132,7 @@ class EncryptedFilePersistenceStore internal constructor(
             deleteIfExistsBestEffort(legacyPath)
             return migrated
         }
+        lastVerifiedDigest = null
         return ChaoxingAppStateSnapshot()
     }
 
@@ -134,8 +141,13 @@ class EncryptedFilePersistenceStore internal constructor(
         val legacyPath = resolveNonDirectoryPath(legacyPlaintextFile)
 
         // Never silently overwrite an existing unreadable/corrupt state file.
+        // Fast-path SHA-256 comparison avoids TEE KeyStore decrypt + JSON parse when file is unchanged externally.
         if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-            readAndDecryptUnlocked(targetPath)
+            val existingBytes = Files.readAllBytes(targetPath)
+            val expectedDigest = lastVerifiedDigest
+            if (expectedDigest == null || !sha256(existingBytes).contentEquals(expectedDigest)) {
+                decryptBytesUnlocked(existingBytes)
+            }
             writeUnlocked(snapshot)
             return
         }
@@ -180,9 +192,11 @@ class EncryptedFilePersistenceStore internal constructor(
         throw IOException("State file does not exist: $targetPath")
     }
 
-    private fun readAndDecryptUnlocked(path: Path): ChaoxingAppStateSnapshot {
-        val encryptedBytes = Files.readAllBytes(path)
-        val plainBytes = AesGcmCipher.decrypt(encryptedBytes, keyProvider())
+    private fun resolveSecretKeyUnlocked(): SecretKey =
+        cachedSecretKey ?: keyProvider().also { cachedSecretKey = it }
+
+    private fun decryptBytesUnlocked(encryptedBytes: ByteArray): ChaoxingAppStateSnapshot {
+        val plainBytes = AesGcmCipher.decrypt(encryptedBytes, resolveSecretKeyUnlocked())
         return ChaoxingAppStateSnapshot.decodedBackupData(plainBytes)
     }
 
@@ -197,8 +211,8 @@ class EncryptedFilePersistenceStore internal constructor(
             ?: throw IOException("Cannot resolve parent directory for $targetPath")
         Files.createDirectories(parentDir)
 
-        val plainBytes = snapshot.encodedBackupData(includeAccounts = true)
-        val encryptedBytes = AesGcmCipher.encrypt(plainBytes, keyProvider())
+        val plainBytes = snapshot.encodedCompactStorageData()
+        val encryptedBytes = AesGcmCipher.encrypt(plainBytes, resolveSecretKeyUnlocked())
         val tempPath = Files.createTempFile(parentDir, ".${targetPath.fileName}.", ".tmp")
         try {
             Files.write(tempPath, encryptedBytes)
@@ -216,10 +230,14 @@ class EncryptedFilePersistenceStore internal constructor(
                     StandardCopyOption.REPLACE_EXISTING,
                 )
             }
+            lastVerifiedDigest = sha256(encryptedBytes)
         } finally {
             deleteIfExistsBestEffort(tempPath)
         }
     }
+
+    private fun sha256(bytes: ByteArray): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
 
     private fun resolveNonDirectoryPath(file: File): Path {
         val path = file.toPath().toAbsolutePath()

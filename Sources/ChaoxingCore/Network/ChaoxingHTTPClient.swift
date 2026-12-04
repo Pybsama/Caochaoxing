@@ -67,6 +67,7 @@ public final class ChaoxingHTTPClient: @unchecked Sendable {
     private var _session: ChaoxingAccountSession
     public var session: ChaoxingAccountSession { lock.withLock { _session } }
     private var generation: UInt64 = 0
+    private var sessionEpoch: UInt64 = 0
     private var isInvalidated = false
     private struct RefreshOperation {
         let id: UUID
@@ -114,6 +115,7 @@ public final class ChaoxingHTTPClient: @unchecked Sendable {
         let cancelled = lock.withLock {
             isInvalidated = true
             generation &+= 1
+            sessionEpoch &+= 1
             _storageCloudToken = nil
             cookies = []
             _session.cookies = []
@@ -130,6 +132,7 @@ public final class ChaoxingHTTPClient: @unchecked Sendable {
             var invalidated: RefreshOperation?
             if _session.phoneNumber != updated.phoneNumber || _session.encryptedPassword != updated.encryptedPassword || _session.deviceCode != updated.deviceCode || cookies != updated.cookies {
                 generation &+= 1
+                sessionEpoch &+= 1
                 _storageCloudToken = nil
                 invalidated = refreshTask
                 refreshTask = nil
@@ -179,6 +182,7 @@ public final class ChaoxingHTTPClient: @unchecked Sendable {
             if _session.configuredFid != fid {
                 _storageCloudToken = nil
                 generation &+= 1
+                sessionEpoch &+= 1
                 invalidated = refreshTask
                 refreshTask = nil
             }
@@ -194,6 +198,7 @@ public final class ChaoxingHTTPClient: @unchecked Sendable {
     public func replaceCookies(_ newCookies: [ChaoxingStoredCookie]) {
         let cancelled = lock.withLock {
             generation &+= 1
+            sessionEpoch &+= 1
             _storageCloudToken = nil
             cookies = ChaoxingCookiePolicy.merging([], with: newCookies)
             _session.cookies = cookies
@@ -227,14 +232,26 @@ public final class ChaoxingHTTPClient: @unchecked Sendable {
                     generation &+= 1
                     _storageCloudToken = nil
                     let refreshID = UUID()
+                    let phone = _session.phoneNumber
                     let task = Task {
+                        ChaoxingDiagnostics.record(category: "AUTH", message: "开始自动重新登录 (\(phone))")
                         let result: Result<ChaoxingAccountSession, Error>
                         do {
                             try Task.checkCancellation()
                             let session = try await operation()
                             try Task.checkCancellation()
+                            ChaoxingDiagnostics.record(category: "AUTH", message: "自动重新登录成功 (\(phone))")
                             result = .success(session)
-                        } catch { result = .failure(error) }
+                        } catch {
+                            if !(error is CancellationError) {
+                                ChaoxingDiagnostics.record(
+                                    category: "AUTH",
+                                    message: "自动重新登录失败 (\(phone)): \(error.localizedDescription)",
+                                    level: .error
+                                )
+                            }
+                            result = .failure(error)
+                        }
                         self.finishRefresh(refreshID, result: result)
                     }
                     refreshTask = RefreshOperation(id: refreshID, task: task, waiters: [waiterID: continuation])
@@ -284,6 +301,47 @@ public final class ChaoxingHTTPClient: @unchecked Sendable {
         lock.withLock { (_session, generation) }
     }
 
+    func currentGeneration() -> UInt64 {
+        lock.withLock { generation }
+    }
+
+    func currentSessionEpoch() -> UInt64 {
+        lock.withLock { sessionEpoch }
+    }
+
+    func awaitActiveRefreshIfAny() async {
+        let activeTask = lock.withLock { refreshTask?.task }
+        if let activeTask {
+            _ = await activeTask.value
+        }
+    }
+
+    final class RefreshRetryContext: @unchecked Sendable {
+        let observedGeneration: UInt64
+        var didReLogin = false
+        init(observedGeneration: UInt64) { self.observedGeneration = observedGeneration }
+    }
+
+    func withConcurrentRefreshRetry<T>(_ block: (RefreshRetryContext) async throws -> T) async throws -> T {
+        let startEpoch = currentSessionEpoch()
+        let startGen = currentGeneration()
+        let ctx = RefreshRetryContext(observedGeneration: startGen)
+        do {
+            return try await block(ctx)
+        } catch let error as ChaoxingError {
+            guard case .sessionExpired = error else { throw error }
+            let shouldRetry = !ctx.didReLogin && lock.withLock {
+                !isInvalidated && sessionEpoch == startEpoch && generation != startGen
+            }
+            guard shouldRetry else { throw error }
+            await awaitActiveRefreshIfAny()
+            let stillSameAccount = lock.withLock { !isInvalidated && sessionEpoch == startEpoch }
+            guard stillSameAccount else { throw error }
+            ChaoxingDiagnostics.record(category: "AUTH", message: "并发会话刷新已完成，透明重试在途请求")
+            return try await block(RefreshRetryContext(observedGeneration: currentGeneration()))
+        }
+    }
+
     public func get(_ url: URL, headers: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -325,13 +383,38 @@ public final class ChaoxingHTTPClient: @unchecked Sendable {
             req.setValue(req.url.flatMap { ChaoxingCookiePolicy.header(cookies, for: $0) }, forHTTPHeaderField: "Cookie")
             return generation
         }
-        let (data, response) = try await urlSession.data(for: req, delegate: ChaoxingRedirectHandler(client: self, generation: requestGeneration))
+        let startedAt = Date()
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await urlSession.data(for: req, delegate: ChaoxingRedirectHandler(client: self, generation: requestGeneration))
+        } catch {
+            if !(error is CancellationError) {
+                let targetHost = req.url?.host ?? ""
+                let targetPath = req.url?.path ?? ""
+                ChaoxingDiagnostics.record(
+                    category: "HTTP",
+                    message: "\(req.httpMethod ?? "GET") \(targetHost)\(targetPath) 失败: \(error.localizedDescription)",
+                    level: .error
+                )
+            }
+            throw error
+        }
         try Task.checkCancellation()
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ChaoxingError.networkError(statusCode: nil, message: "无效的 HTTP 响应")
         }
         guard lock.withLock({ generation == requestGeneration }) else { throw ChaoxingError.sessionExpired("账号会话已变更，请重试") }
         receiveCookies(httpResponse, generation: requestGeneration)
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+        if httpResponse.statusCode >= 400 || httpResponse.statusCode == 302 || elapsedMs >= 2500 {
+            let host = httpResponse.url?.host ?? req.url?.host ?? ""
+            let path = httpResponse.url?.path ?? req.url?.path ?? ""
+            ChaoxingDiagnostics.record(
+                category: "HTTP",
+                message: "\(req.httpMethod ?? "GET") \(host)\(path) -> \(httpResponse.statusCode) (\(elapsedMs)ms)",
+                level: httpResponse.statusCode >= 400 ? .warn : .info
+            )
+        }
         return (data, httpResponse)
     }
 

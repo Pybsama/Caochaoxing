@@ -11,6 +11,7 @@ import UIKit
 public struct IOSCourseStudyDependencies: Sendable {
     public var fetchCourseChapters: @Sendable (ChaoxingHTTPClient, Int64, Int, Int64) async throws -> (cpi: Int64, chapters: [ChaoxingChapterNode])
     public var fetchChapterContent: @Sendable (ChaoxingHTTPClient, Int64, Int, String, Int64) async throws -> ChaoxingChapterContent
+    public var fetchChapterContentForScan: (@Sendable (ChaoxingHTTPClient, Int64, Int, String, Int64) async throws -> ChaoxingChapterContent)?
     public var sendVideoLog: @Sendable (ChaoxingHTTPClient, ChaoxingVideoTask, Int, ChaoxingVideoDragEvent) async throws -> ChaoxingVideoLogResponse
     public var completeDocumentTask: @Sendable (ChaoxingHTTPClient, ChaoxingChapterAttachment) async throws -> Bool
     public var fetchLiveInfo: @Sendable (ChaoxingHTTPClient, ChaoxingLiveTask) async throws -> ChaoxingLiveInfo
@@ -22,6 +23,7 @@ public struct IOSCourseStudyDependencies: Sendable {
     public init(
         fetchCourseChapters: @escaping @Sendable (ChaoxingHTTPClient, Int64, Int, Int64) async throws -> (cpi: Int64, chapters: [ChaoxingChapterNode]),
         fetchChapterContent: @escaping @Sendable (ChaoxingHTTPClient, Int64, Int, String, Int64) async throws -> ChaoxingChapterContent,
+        fetchChapterContentForScan: (@Sendable (ChaoxingHTTPClient, Int64, Int, String, Int64) async throws -> ChaoxingChapterContent)? = nil,
         sendVideoLog: @escaping @Sendable (ChaoxingHTTPClient, ChaoxingVideoTask, Int, ChaoxingVideoDragEvent) async throws -> ChaoxingVideoLogResponse,
         completeDocumentTask: @escaping @Sendable (ChaoxingHTTPClient, ChaoxingChapterAttachment) async throws -> Bool,
         fetchLiveInfo: @escaping @Sendable (ChaoxingHTTPClient, ChaoxingLiveTask) async throws -> ChaoxingLiveInfo = { _, task in
@@ -58,6 +60,7 @@ public struct IOSCourseStudyDependencies: Sendable {
     ) {
         self.fetchCourseChapters = fetchCourseChapters
         self.fetchChapterContent = fetchChapterContent
+        self.fetchChapterContentForScan = fetchChapterContentForScan
         self.sendVideoLog = sendVideoLog
         self.completeDocumentTask = completeDocumentTask
         self.fetchLiveInfo = fetchLiveInfo
@@ -83,6 +86,16 @@ public struct IOSCourseStudyDependencies: Sendable {
                 classId: classId,
                 chapterId: chapterId,
                 cpi: cpi
+            )
+        },
+        fetchChapterContentForScan: { client, courseId, classId, chapterId, cpi in
+            try await ChaoxingCourseStudyService.fetchChapterContent(
+                client: client,
+                courseId: courseId,
+                classId: classId,
+                chapterId: chapterId,
+                cpi: cpi,
+                skipPassedMediaMetadata: true
             )
         },
         sendVideoLog: { client, task, playingTimeSec, event in
@@ -224,7 +237,7 @@ public final class IOSCourseStudyController {
     }()
 
     private static let chapterScanConcurrency = 6
-    private static let maxScanPasses = 2
+    private static let maxScanPasses = 12
     private static let default403CooldownSec = 60
     private static let maxLogEntries = 80
 
@@ -682,6 +695,7 @@ public final class IOSCourseStudyController {
 
             for pass in 1...Self.maxScanPasses {
                 guard !Task.isCancelled, self.watchGeneration == expectedGen else { return }
+                let completedBeforePass = self.completedCount + self.completedDocsCount
                 var pendingQueue: [QueuedItem] = []
                 var discoveredInPass = 0
                 var scanningDone = false
@@ -725,7 +739,8 @@ public final class IOSCourseStudyController {
                             let fetchedSlice = await withTaskGroup(of: (Int, ChaoxingChapterNode, ChaoxingChapterContent?).self) { group in
                                 for (idx, ch) in slice.enumerated() {
                                     group.addTask { [deps = self.dependencies] in
-                                        let content = try? await deps.fetchChapterContent(client, ch.courseId, ch.classId, ch.id, chapterCache.cpi)
+                                        let scanFetch = deps.fetchChapterContentForScan ?? deps.fetchChapterContent
+                                        let content = try? await scanFetch(client, ch.courseId, ch.classId, ch.id, chapterCache.cpi)
                                         return (idx, ch, content)
                                     }
                                 }
@@ -859,7 +874,8 @@ public final class IOSCourseStudyController {
                     await Task.yield()
                 }
 
-                if discoveredInPass == 0 {
+                let completedAfterPass = self.completedCount + self.completedDocsCount
+                if completedAfterPass <= completedBeforePass {
                     break
                 }
             }

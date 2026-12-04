@@ -19,11 +19,11 @@ import com.caochaoxing.core.model.ChaoxingSignActivity
 import com.caochaoxing.core.network.ChaoxingHttpClient
 import com.caochaoxing.core.signer.ChaoxingSignOutcome
 import com.caochaoxing.core.store.ChaoxingAppStateSnapshot
+import com.caochaoxing.core.store.ChaoxingAppStateSupport
 import com.caochaoxing.core.store.ChaoxingSignHistoryEntry
-import java.time.Instant
 
-internal const val MAX_SIGN_HISTORY = 100
-internal const val MAX_BATCH_DELAY_MS = 60_000
+internal const val MAX_SIGN_HISTORY = ChaoxingAppStateSupport.MAX_SIGN_HISTORY
+internal const val MAX_BATCH_DELAY_MS = ChaoxingAppStateSupport.MAX_BATCH_DELAY_MS
 
 /**
  * Pairs a course with an active unsigned [ChaoxingSignActivity] discovered by the radar scanner.
@@ -152,25 +152,15 @@ data class AppUiState(
         } ?: accounts.firstOrNull { it.isPrimary } ?: accounts.firstOrNull()
 
     val currentUserAgent: String
-        get() {
-            selectedCustomClientId?.let { id ->
-                customClientProfiles.firstOrNull { it.id == id }
-                    ?.userAgent
-                    ?.trim()
-                    ?.takeIf { it.isNotEmpty() }
-                    ?.let { return it }
-            }
-            val trimmed = customUserAgent.trim()
-            return trimmed.ifEmpty { selectedClientPreset.userAgent }
-        }
+        get() = ChaoxingAppStateSupport.resolveUserAgent(
+            selectedClientPreset = selectedClientPreset,
+            customUserAgent = customUserAgent,
+            customClientProfiles = customClientProfiles,
+            selectedCustomClientId = selectedCustomClientId,
+        )
 
     val allAccountTags: List<String>
-        get() = accounts.asSequence()
-            .flatMap { it.tags.asSequence() }
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toSortedSet()
-            .toList()
+        get() = ChaoxingAppStateSupport.allSortedAccountTags(accounts)
 
     val pendingRadarActivities: List<ChaoxingSignActivity>
         get() = pendingRadarItems.map { it.activity }
@@ -180,7 +170,7 @@ data class AppUiState(
 }
 
 internal fun normalizeAccountTags(tags: List<String>): List<String> =
-    tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    ChaoxingAppStateSupport.normalizeAccountTags(tags)
 
 internal fun AppUiState.toSnapshot(): ChaoxingAppStateSnapshot =
     ChaoxingAppStateSnapshot(
@@ -203,108 +193,10 @@ internal fun mergeAppStateSnapshots(
     base: ChaoxingAppStateSnapshot,
     imported: ChaoxingAppStateSnapshot,
     currentActivePhone: String?,
-): Pair<ChaoxingAppStateSnapshot, String?> {
-    val mergedPresets = base.locationPresets.toMutableList()
-    for (preset in imported.locationPresets) {
-        val byId = mergedPresets.indexOfFirst { it.id == preset.id }
-        if (byId >= 0) {
-            mergedPresets[byId] = preset
-        } else {
-            val duplicate = mergedPresets.any {
-                it.name == preset.name &&
-                    it.address == preset.address &&
-                    it.latitude == preset.latitude &&
-                    it.longitude == preset.longitude
-            }
-            if (!duplicate) {
-                mergedPresets.add(preset)
-            }
-        }
-    }
-
-    val mergedProfiles = base.customClientProfiles.toMutableList()
-    val remappedProfileIds = HashMap<String, String>()
-    for (profile in imported.customClientProfiles) {
-        val byId = mergedProfiles.indexOfFirst { it.id == profile.id }
-        if (byId >= 0) {
-            mergedProfiles[byId] = profile
-            remappedProfileIds[profile.id] = profile.id
-        } else {
-            val existing = mergedProfiles.firstOrNull {
-                it.name == profile.name && it.userAgent == profile.userAgent
-            }
-            if (existing != null) {
-                remappedProfileIds[profile.id] = existing.id
-            } else {
-                mergedProfiles.add(profile)
-                remappedProfileIds[profile.id] = profile.id
-            }
-        }
-    }
-
-    val mergedBindings = base.courseLocationBindings + imported.courseLocationBindings
-    val mergedStars = (base.starredCourseIds + imported.starredCourseIds).distinct().sorted()
-
-    val existingPrimaryPhone = base.accounts.firstOrNull { it.isPrimary }?.phoneNumber
-    val mergedAccounts = base.accounts.toMutableList()
-    for (incoming in imported.accounts) {
-        val idx = mergedAccounts.indexOfFirst { it.phoneNumber == incoming.phoneNumber }
-        if (idx >= 0) {
-            mergedAccounts[idx] = incoming.copy(
-                tags = normalizeAccountTags(mergedAccounts[idx].tags + incoming.tags),
-            )
-        } else {
-            mergedAccounts.add(incoming.copy(tags = normalizeAccountTags(incoming.tags)))
-        }
-    }
-    val chosenPrimary = existingPrimaryPhone
-        ?: mergedAccounts.firstOrNull { it.isPrimary }?.phoneNumber
-        ?: mergedAccounts.firstOrNull()?.phoneNumber
-    for (i in mergedAccounts.indices) {
-        mergedAccounts[i] = mergedAccounts[i].copy(
-            isPrimary = mergedAccounts[i].phoneNumber == chosenPrimary,
-        )
-    }
-    val nextActivePhone = if (currentActivePhone != null && mergedAccounts.any { it.phoneNumber == currentActivePhone }) {
-        currentActivePhone
-    } else {
-        chosenPrimary
-    }
-
-    val selectedPresetRaw = (ChaoxingClientPreset.fromRawValue(imported.selectedClientPreset)
-        ?: ChaoxingClientPreset.DEFAULT).rawValue
-    var resolvedCustomProfileId = imported.selectedCustomClientId?.let { id ->
-        remappedProfileIds[id] ?: id.takeIf { candidateId -> mergedProfiles.any { it.id == candidateId } }
-    }
-    if (resolvedCustomProfileId != null && mergedProfiles.none { it.id == resolvedCustomProfileId }) {
-        resolvedCustomProfileId = null
-    }
-
-    val mergedHistory = base.signHistory.toMutableList()
-    val seenHistoryIds = mergedHistory.mapTo(HashSet()) { it.id }
-    for (entry in imported.signHistory) {
-        if (seenHistoryIds.add(entry.id)) {
-            mergedHistory.add(entry)
-        }
-    }
-    val sortedHistory = mergedHistory
-        .sortedByDescending { it.timestampInstant() ?: Instant.EPOCH }
-        .take(MAX_SIGN_HISTORY)
-
-    val candidate = ChaoxingAppStateSnapshot(
-        accounts = mergedAccounts,
-        locationPresets = mergedPresets,
-        selectedClientPreset = selectedPresetRaw,
-        customUserAgent = imported.customUserAgent,
-        customClientProfiles = mergedProfiles,
-        selectedCustomClientId = resolvedCustomProfileId,
-        enableLocationJitter = imported.enableLocationJitter,
-        batchSignDelayMs = imported.batchSignDelayMs,
-        enableImageObfuscation = imported.enableImageObfuscation,
-        autoSolveCaptcha = imported.autoSolveCaptcha,
-        signHistory = sortedHistory,
-        courseLocationBindings = mergedBindings,
-        starredCourseIds = mergedStars,
+): Pair<ChaoxingAppStateSnapshot, String?> =
+    ChaoxingAppStateSupport.mergeAppStateSnapshots(
+        base = base,
+        imported = imported,
+        currentActivePhone = currentActivePhone,
+        maxSignHistory = MAX_SIGN_HISTORY,
     )
-    return candidate to nextActivePhone
-}

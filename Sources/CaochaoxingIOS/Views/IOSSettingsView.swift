@@ -255,6 +255,39 @@ struct IOSSettingsView: View {
                 }
 
                 Section {
+                    Button {
+                        let report = ChaoxingDiagnostics.exportReport(
+                            platform: "iOS",
+                            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0",
+                            extraSummary: [
+                                "Accounts": "\(appState.accounts.count)",
+                                "Courses": "\(appState.courses.count)",
+                                "ClientPreset": appState.selectedClientPreset.rawValue
+                            ]
+                        )
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = report
+                        #endif
+                        appState.statusMessage = "已复制脱敏诊断日志到剪贴板"
+                    } label: {
+                        Label("复制脱敏诊断日志（\(ChaoxingDiagnostics.snapshot().count) 条）", systemImage: "doc.on.clipboard")
+                    }
+                    .cxCardRow()
+
+                    Button(role: .destructive) {
+                        ChaoxingDiagnostics.clear()
+                        appState.statusMessage = "已清空诊断日志"
+                    } label: {
+                        Label("清空诊断日志", systemImage: "trash")
+                    }
+                    .cxCardRow()
+                } header: {
+                    CxSectionHeader("故障诊断")
+                } footer: {
+                    Text("自动记录异常请求、重登与签到结果，已打码手机号、密码与 Cookie，遇到报错可一键复制反馈。")
+                }
+
+                Section {
                     Button(role: .destructive) {
                         showLogoutConfirmation = true
                     } label: {

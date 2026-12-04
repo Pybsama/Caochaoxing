@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.caochaoxing.core.model.ChaoxingAccountSession
 import com.caochaoxing.core.model.ChaoxingClientPreset
+import com.caochaoxing.core.util.ChaoxingDiagnostics
 import com.caochaoxing.windows.platform.DesktopSystemTools
 import com.caochaoxing.windows.platform.WindowsPaths
 import com.caochaoxing.windows.state.AppThemeMode
@@ -339,6 +340,25 @@ fun SettingsScreen(
                     Icon(Icons.Outlined.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("导入并合并备份")
+                }
+
+                OutlinedButton(onClick = {
+                    val report = ChaoxingDiagnostics.exportReport(
+                        platform = "${System.getProperty("os.name")} ${System.getProperty("os.version")}",
+                        appVersion = "1.2.0",
+                        extraSummary = mapOf(
+                            "Accounts" to uiState.accounts.size.toString(),
+                            "Courses" to uiState.courses.size.toString(),
+                            "ClientPreset" to uiState.selectedClientPreset.rawValue,
+                        ),
+                    )
+                    if (DesktopSystemTools.writeClipboardText(report)) {
+                        appState.setStatusMessage("已复制脱敏诊断日志到剪贴板")
+                    } else {
+                        appState.setErrorMessage("无法写入系统剪贴板")
+                    }
+                }) {
+                    Text("复制诊断日志")
                 }
 
                 OutlinedButton(onClick = {

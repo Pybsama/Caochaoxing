@@ -15,14 +15,28 @@ public enum ChaoxingCloudDriveService {
         if let cached = client.storageCloudToken {
             return cached
         }
-        let (data, response) = try await client.get(tokenURL)
-        guard (200..<300).contains(response.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let token = json["_token"] as? String, !token.isEmpty else {
-            throw ChaoxingError.parseFailed("获取超星云盘 Token 失败")
+        return try await client.withConcurrentRefreshRetry { retryCtx in
+            var (data, response) = try await client.get(tokenURL)
+            var json = (200..<300).contains(response.statusCode)
+                ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                : nil
+            var token = (json?["_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if token == nil && (response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302 || json == nil) {
+                retryCtx.didReLogin = true
+                if (try? await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)) != nil {
+                    (data, response) = try await client.get(tokenURL)
+                    json = (200..<300).contains(response.statusCode)
+                        ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                        : nil
+                    token = (json?["_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                }
+            }
+            guard let resolved = token else {
+                throw ChaoxingError.parseFailed("获取超星云盘 Token 失败")
+            }
+            client.storageCloudToken = resolved
+            return resolved
         }
-        client.storageCloudToken = token
-        return token
     }
 
     public static func uploadImage(client: ChaoxingHTTPClient, imageData: Data, filename: String = "\(UUID().uuidString).jpg") async throws -> String {
@@ -98,14 +112,27 @@ public enum ChaoxingFaceService {
     public static let sharedImageURLFormat = "https://p.cldisk.com/star4/%@/origin.jpg"
 
     public static func fetchUserProfileFaceObjectId(client: ChaoxingHTTPClient) async throws -> String {
-        let (data, response) = try await client.get(profileFaceURL)
-        guard (200..<300).contains(response.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let dataObj = json["data"] as? [String: Any],
-              let oldObjectId = dataObj["oldObjectId"] as? String, !oldObjectId.isEmpty else {
-            throw ChaoxingError.faceError("获取人脸底库照片失败，可能当前账号未设置过人脸识别照片")
+        try await client.withConcurrentRefreshRetry { retryCtx in
+            var (data, response) = try await client.get(profileFaceURL)
+            var json = (200..<300).contains(response.statusCode)
+                ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                : nil
+            if response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302
+                || ((200..<300).contains(response.statusCode) && json == nil) {
+                retryCtx.didReLogin = true
+                if (try? await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)) != nil {
+                    (data, response) = try await client.get(profileFaceURL)
+                    json = (200..<300).contains(response.statusCode)
+                        ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                        : nil
+                }
+            }
+            guard let dataObj = json?["data"] as? [String: Any],
+                  let oldObjectId = dataObj["oldObjectId"] as? String, !oldObjectId.isEmpty else {
+                throw ChaoxingError.faceError("获取人脸底库照片失败，可能当前账号未设置过人脸识别照片")
+            }
+            return oldObjectId
         }
-        return oldObjectId
     }
 
     public static func fetchUserProfileFaceImageURL(client: ChaoxingHTTPClient) async throws -> URL {
@@ -148,21 +175,35 @@ public enum ChaoxingFaceService {
         } else {
             [:]
         }
-        let (data, response) = try await client.get(url, headers: headers)
-        guard (200..<300).contains(response.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let enc = json["enc"] as? String, !enc.isEmpty else {
-            throw ChaoxingError.faceError("获取人脸校验凭证 faceEnc 失败")
+        return try await client.withConcurrentRefreshRetry { retryCtx in
+            var (data, response) = try await client.get(url, headers: headers)
+            var json = (200..<300).contains(response.statusCode)
+                ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                : nil
+            if response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302
+                || ((200..<300).contains(response.statusCode) && json == nil) {
+                retryCtx.didReLogin = true
+                if (try? await ChaoxingAuthService.reLoginIfStale(client: client, observedGeneration: retryCtx.observedGeneration)) != nil {
+                    (data, response) = try await client.get(url, headers: headers)
+                    json = (200..<300).contains(response.statusCode)
+                        ? (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                        : nil
+                }
+            }
+            guard let json,
+                  let enc = json["enc"] as? String, !enc.isEmpty else {
+                throw ChaoxingError.faceError("获取人脸校验凭证 faceEnc 失败")
+            }
+            let rawCode: String?
+            if let str = json["code"] as? String, !str.isEmpty {
+                rawCode = str
+            } else if let num = json["code"] as? NSNumber {
+                rawCode = num.stringValue
+            } else {
+                rawCode = nil
+            }
+            return ChaoxingFaceCheckResult(enc: enc, code: rawCode)
         }
-        let rawCode: String?
-        if let str = json["code"] as? String, !str.isEmpty {
-            rawCode = str
-        } else if let num = json["code"] as? NSNumber {
-            rawCode = num.stringValue
-        } else {
-            rawCode = nil
-        }
-        return ChaoxingFaceCheckResult(enc: enc, code: rawCode)
     }
 
     public static func checkFaceResultAndGetEnc(

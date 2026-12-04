@@ -49,8 +49,8 @@ data class PixelImage(
 }
 
 /**
- * Pure on-device slider captcha solver using cutout alpha boundary correlation against
- * background grayscale gradients (`|gx| + |gy|`), aligned with the Swift `ChaoxingCaptchaSolver`.
+ * High-speed pure on-device slider captcha solver using exact branch-and-bound over
+ * 4x4 separable max-pooled integer luminance gradients (`|gx| + |gy|`), aligned with Swift.
  */
 object ChaoxingCaptchaSolver {
     private const val MIN_CUTOUT_DIMENSION = 8
@@ -58,8 +58,8 @@ object ChaoxingCaptchaSolver {
     private const val ALPHA_THRESHOLD = 128
     private const val MAX_EDGE_SAMPLES = 2_048
     private const val MAX_SEARCH_BUDGET = 12_000_000L
-    private const val PEAK_UNIQUENESS_MARGIN = 1.01f
     private const val PEAK_EXCLUSION_RADIUS = 2
+    private const val TILE_SIZE = 4
 
     /**
      * Estimates the horizontal `xPosition` of [cutout] within [shade], or returns `null`
@@ -85,41 +85,35 @@ object ChaoxingCaptchaSolver {
             return null
         }
 
-        // 1. Compute background grayscale luminance and gradient magnitude (|gx| + |gy|).
-        val bgPixels = shade.argbPixels
-        val bgGray = FloatArray(bgW * bgH) { i ->
-            val px = bgPixels[i]
-            val r = (px ushr 16) and 0xFF
-            val g = (px ushr 8) and 0xFF
-            val b = px and 0xFF
-            0.299f * r + 0.587f * g + 0.114f * b
-        }
-
-        val bgGrad = FloatArray(bgW * bgH)
-        for (y in 1 until (bgH - 1)) {
-            val rowOffset = y * bgW
-            for (x in 1 until (bgW - 1)) {
-                val idx = rowOffset + x
-                val gx = abs(bgGray[idx + 1] - bgGray[idx - 1])
-                val gy = abs(bgGray[idx + bgW] - bgGray[idx - bgW])
-                bgGrad[idx] = gx + gy
+        // 1. Extract cutout alpha boundary pixels (including 1px border on tightly-cropped pieces
+        //    as long as the cutout actually contains transparent pixels).
+        val cutPixels = cutout.argbPixels
+        var hasTransparent = false
+        for (px in cutPixels) {
+            if (((px ushr 24) and 0xFF) < ALPHA_THRESHOLD) {
+                hasTransparent = true
+                break
             }
         }
+        if (!hasTransparent) {
+            return null
+        }
 
-        // 2. Extract interior cutout alpha boundary pixels (alpha >= 128 adjacent to < 128).
-        val cutPixels = cutout.argbPixels
-        val sampleDx = IntArray(MAX_EDGE_SAMPLES)
-        val sampleDy = IntArray(MAX_EDGE_SAMPLES)
+        val sampleOffsets = IntArray(MAX_EDGE_SAMPLES)
         var sampleCount = 0
 
-        for (y in 1 until (cutH - 1)) {
+        for (y in 0 until cutH) {
             val rowOffset = y * cutW
-            for (x in 1 until (cutW - 1)) {
+            val bgRowOffset = y * bgW
+            val onVerticalEdge = (y == 0 || y == cutH - 1)
+            for (x in 0 until cutW) {
                 val idx = rowOffset + x
-                val alpha = (cutPixels[idx] ushr 24) and 0xFF
-                if (alpha < ALPHA_THRESHOLD) continue
+                if (((cutPixels[idx] ushr 24) and 0xFF) < ALPHA_THRESHOLD) continue
 
-                val isBoundary = ((cutPixels[idx - 1] ushr 24) and 0xFF) < ALPHA_THRESHOLD ||
+                val isBoundary = onVerticalEdge ||
+                    x == 0 ||
+                    x == cutW - 1 ||
+                    ((cutPixels[idx - 1] ushr 24) and 0xFF) < ALPHA_THRESHOLD ||
                     ((cutPixels[idx + 1] ushr 24) and 0xFF) < ALPHA_THRESHOLD ||
                     ((cutPixels[idx - cutW] ushr 24) and 0xFF) < ALPHA_THRESHOLD ||
                     ((cutPixels[idx + cutW] ushr 24) and 0xFF) < ALPHA_THRESHOLD
@@ -128,8 +122,7 @@ object ChaoxingCaptchaSolver {
                     if (sampleCount >= MAX_EDGE_SAMPLES) {
                         return null
                     }
-                    sampleDx[sampleCount] = x
-                    sampleDy[sampleCount] = y
+                    sampleOffsets[sampleCount] = bgRowOffset + x
                     sampleCount++
                 }
             }
@@ -139,7 +132,6 @@ object ChaoxingCaptchaSolver {
             return null
         }
 
-        // 3. Slide window across candidate positions and enforce bounded search budget.
         val minX = min(MIN_SCAN_X, max(0, bgW - cutW - 1))
         val maxX = bgW - cutW
         val maxY = bgH - cutH
@@ -149,36 +141,166 @@ object ChaoxingCaptchaSolver {
             return null
         }
 
-        val bestScoreByX = FloatArray(maxX + 1)
-        var bestScore = -1f
+        // 2. Fixed-point integer background luminance (77*R + 150*G + 29*B) >> 8 and |gx| + |gy|.
+        val bgPixels = shade.argbPixels
+        val totalBg = bgW * bgH
+        val bgGray = IntArray(totalBg)
+        for (i in 0 until totalBg) {
+            val px = bgPixels[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            bgGray[i] = (77 * r + 150 * g + 29 * b) ushr 8
+        }
+
+        val bgGrad = IntArray(totalBg)
+        for (y in 1 until (bgH - 1)) {
+            val rowOffset = y * bgW
+            for (x in 1 until (bgW - 1)) {
+                val idx = rowOffset + x
+                bgGrad[idx] = abs(bgGray[idx + 1] - bgGray[idx - 1]) +
+                    abs(bgGray[idx + bgW] - bgGray[idx - bgW])
+            }
+        }
+
+        val bestScoreByX = IntArray(maxX + 1)
+        var bestScore = -1
         var bestX = minX
 
-        for (y0 in 0..maxY) {
-            if (Thread.currentThread().isInterrupted) {
-                return null
+        // Fast 1D path when cutout height nearly equals background height (e.g. full-height strips).
+        if (maxY < TILE_SIZE || (maxX - minX) < TILE_SIZE) {
+            for (y0 in 0..maxY) {
+                if (Thread.currentThread().isInterrupted) return null
+                val yBase = y0 * bgW
+                for (x0 in minX..maxX) {
+                    val base = yBase + x0
+                    var score = 0
+                    for (i in 0 until sampleCount) {
+                        score += bgGrad[base + sampleOffsets[i]]
+                    }
+                    if (score > bestScoreByX[x0]) bestScoreByX[x0] = score
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestX = x0
+                    }
+                }
             }
-            val yBaseOffset = y0 * bgW
-            for (x0 in minX..maxX) {
-                var score = 0f
+            return finalizePeak(bestScore, bestX, minX, maxX, bestScoreByX)
+        }
+
+        // 3. Exact branch-and-bound via separable 4x4 forward max-pooling:
+        //    blockMax[y, x] = max_{dy in 0..3, dx in 0..3} bgGrad[y + dy, x + dx]
+        //    guarantees sum(blockMax[by + sy, bx + sx]) >= exact score for EVERY (x0, y0) in tile [bx..bx+3, by..by+3].
+        val horizMax = IntArray(totalBg)
+        for (y in 0 until bgH) {
+            val rowOffset = y * bgW
+            for (x in 0 until bgW) {
+                val endX = min(bgW - 1, x + TILE_SIZE - 1)
+                var m = bgGrad[rowOffset + x]
+                for (k in (x + 1)..endX) {
+                    val v = bgGrad[rowOffset + k]
+                    if (v > m) m = v
+                }
+                horizMax[rowOffset + x] = m
+            }
+        }
+        val blockMax = IntArray(totalBg)
+        for (y in 0 until bgH) {
+            val rowOffset = y * bgW
+            val endY = min(bgH - 1, y + TILE_SIZE - 1)
+            for (x in 0 until bgW) {
+                var m = horizMax[rowOffset + x]
+                for (k in (y + 1)..endY) {
+                    val v = horizMax[k * bgW + x]
+                    if (v > m) m = v
+                }
+                blockMax[rowOffset + x] = m
+            }
+        }
+
+        val tilesX = ((maxX - minX) / TILE_SIZE) + 1
+        val tilesY = (maxY / TILE_SIZE) + 1
+        val tileCount = tilesX * tilesY
+        val tilePacked = LongArray(tileCount)
+        var tIdx = 0
+
+        for (ty in 0 until tilesY) {
+            if (Thread.currentThread().isInterrupted) return null
+            val by = ty * TILE_SIZE
+            val yBase = by * bgW
+            for (tx in 0 until tilesX) {
+                val bx = minX + tx * TILE_SIZE
+                val base = yBase + bx
+                var ub = 0
                 for (i in 0 until sampleCount) {
-                    val bgIdx = yBaseOffset + sampleDy[i] * bgW + x0 + sampleDx[i]
-                    score += bgGrad[bgIdx]
+                    ub += blockMax[base + sampleOffsets[i]]
                 }
-                if (score > bestScoreByX[x0]) {
-                    bestScoreByX[x0] = score
-                }
-                if (score > bestScore) {
-                    bestScore = score
-                    bestX = x0
+                // Pack (upperBound in high 32 bits, tileIndex in low 32 bits) for zero-allocation sorting.
+                tilePacked[tIdx] = (ub.toLong() shl 32) or (tIdx.toLong() and 0xFFFF_FFFFL)
+                tIdx++
+            }
+        }
+
+        tilePacked.sort()
+
+        // Evaluate tiles from highest upper bound down, pruning provably suboptimal tiles.
+        for (k in (tileCount - 1) downTo 0) {
+            if (Thread.currentThread().isInterrupted) return null
+            val packed = tilePacked[k]
+            val ub = (packed ushr 32).toInt()
+            if (ub <= 0) break
+
+            // Once bestScore is known, if even ub * 1.01 <= bestScore, no remaining tile can
+            // beat bestScore OR raise an alternative peak enough to violate the 1.01 uniqueness margin.
+            if (bestScore > 0 && ub.toLong() * 101L < bestScore.toLong() * 100L) {
+                break
+            }
+
+            val linearTile = (packed and 0xFFFF_FFFFL).toInt()
+            val ty = linearTile / tilesX
+            val tx = linearTile - ty * tilesX
+            val by = ty * TILE_SIZE
+            val bx = minX + tx * TILE_SIZE
+            val endY = min(maxY, by + TILE_SIZE - 1)
+            val endX = min(maxX, bx + TILE_SIZE - 1)
+
+            // If this tile cannot beat bestScore and lies entirely inside the exclusion radius of bestX, skip it.
+            if (bestScore > 0 && ub <= bestScore &&
+                abs(bx - bestX) <= PEAK_EXCLUSION_RADIUS &&
+                abs(endX - bestX) <= PEAK_EXCLUSION_RADIUS
+            ) {
+                continue
+            }
+
+            for (y0 in by..endY) {
+                val yBase = y0 * bgW
+                for (x0 in bx..endX) {
+                    val base = yBase + x0
+                    var score = 0
+                    for (i in 0 until sampleCount) {
+                        score += bgGrad[base + sampleOffsets[i]]
+                    }
+                    if (score > bestScoreByX[x0]) bestScoreByX[x0] = score
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestX = x0
+                    }
                 }
             }
         }
 
-        if (!(bestScore > 0f)) {
-            return null
-        }
+        return finalizePeak(bestScore, bestX, minX, maxX, bestScoreByX)
+    }
 
-        var alternative = 0f
+    private fun finalizePeak(
+        bestScore: Int,
+        bestX: Int,
+        minX: Int,
+        maxX: Int,
+        bestScoreByX: IntArray,
+    ): Int? {
+        if (bestScore <= 0) return null
+        var alternative = 0
         for (x in minX..maxX) {
             if (abs(x - bestX) > PEAK_EXCLUSION_RADIUS) {
                 val candidate = bestScoreByX[x]
@@ -187,8 +309,7 @@ object ChaoxingCaptchaSolver {
                 }
             }
         }
-
-        if (!(bestScore > alternative * PEAK_UNIQUENESS_MARGIN)) {
+        if (bestScore.toLong() * 100L <= alternative.toLong() * 101L) {
             return null
         }
         return bestX

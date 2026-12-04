@@ -47,11 +47,31 @@ object ChaoxingActivityService {
                 "classId" to course.classId.toString(),
             ),
         )
-        val response = client.get(url)
-        if (!response.isSuccessful) {
-            throw ChaoxingError.NetworkError(statusCode = response.statusCode, message = "获取课程活动失败")
+        return client.withConcurrentRefreshRetry { retryCtx ->
+            var response = client.get(url)
+            val needsAuth = response.statusCode in setOf(401, 403, 302) ||
+                (response.isSuccessful && parseJsonObjectOrNull(response.body)?.let { root ->
+                    root.strictBooleanOrNull("result") == false || root.objectOrNull("data") == null
+                } ?: true)
+            if (needsAuth) {
+                retryCtx.didReLogin = true
+                val refreshed = try {
+                    ChaoxingAuthService.reLoginIfStale(endpoints, client, retryCtx.observedGeneration)
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (refreshed) {
+                    response = client.get(url)
+                }
+            }
+            if (!response.isSuccessful) {
+                throw ChaoxingError.NetworkError(statusCode = response.statusCode, message = "获取课程活动失败")
+            }
+            parseActivitiesJson(response.body, course)
         }
-        return parseActivitiesJson(response.body, course)
     }
 
     fun parseActivitiesJson(data: ByteArray, course: ChaoxingCourse): List<ChaoxingSignActivity> =
@@ -117,6 +137,7 @@ object ChaoxingActivityService {
         activeId: Long,
         fallbackClassId: Int = 0,
         fallbackCourseId: Long = 0L,
+        cachedCourseIdByClassId: Map<Int, Long> = emptyMap(),
     ): ChaoxingSignDetailMetadata =
         fetchSignDetail(
             endpoints = ChaoxingEndpoints.PRODUCTION,
@@ -124,6 +145,7 @@ object ChaoxingActivityService {
             activeId = activeId,
             fallbackClassId = fallbackClassId,
             fallbackCourseId = fallbackCourseId,
+            cachedCourseIdByClassId = cachedCourseIdByClassId,
         )
 
     internal suspend fun fetchSignDetail(
@@ -132,7 +154,8 @@ object ChaoxingActivityService {
         activeId: Long,
         fallbackClassId: Int = 0,
         fallbackCourseId: Long = 0L,
-    ): ChaoxingSignDetailMetadata {
+        cachedCourseIdByClassId: Map<Int, Long> = emptyMap(),
+    ): ChaoxingSignDetailMetadata = client.withConcurrentRefreshRetry { retryCtx ->
         val url = ChaoxingHttpClient.encodeChaoxingUrl(
             endpoints.signInfoBase,
             listOf("activeId" to activeId.toString()),
@@ -143,8 +166,9 @@ object ChaoxingActivityService {
         val needsReLogin = response.statusCode in setOf(401, 403, 302) ||
             (response.isSuccessful && (root == null || root.strictBooleanOrNull("result") == false || info == null))
         if (needsReLogin) {
+            retryCtx.didReLogin = true
             val reLoggedIn = try {
-                ChaoxingAuthService.reLogin(endpoints, client)
+                ChaoxingAuthService.reLoginIfStale(endpoints, client, retryCtx.observedGeneration)
                 true
             } catch (e: CancellationException) {
                 throw e
@@ -178,7 +202,9 @@ object ChaoxingActivityService {
             ?: info.longOrStringLongOrNull("courseid")
             ?: fallbackCourseId
         if (courseId == 0L && classId != 0) {
-            courseId = ChaoxingCourseService.getCourseIdFromClassId(endpoints, client, classId) ?: 0L
+            courseId = cachedCourseIdByClassId[classId]
+                ?: ChaoxingCourseService.getCourseIdFromClassId(endpoints, client, classId)
+                ?: 0L
         }
 
         val isCaptcha = parseBoolFlag(info["ifNeedVCode"])
@@ -218,7 +244,7 @@ object ChaoxingActivityService {
             courseId = courseId,
         )
 
-        return ChaoxingSignDetailMetadata(
+        ChaoxingSignDetailMetadata(
             activeId = activeId,
             signType = signType,
             title = title,
@@ -236,30 +262,39 @@ object ChaoxingActivityService {
     suspend fun buildActivityFromQrCode(
         client: ChaoxingHttpClient,
         qrResult: ChaoxingQrCodeParseResult,
+        cachedCourseIdByClassId: Map<Int, Long> = emptyMap(),
     ): ChaoxingSignActivity =
-        buildActivityFromQrCode(ChaoxingEndpoints.PRODUCTION, client, qrResult)
+        buildActivityFromQrCode(ChaoxingEndpoints.PRODUCTION, client, qrResult, cachedCourseIdByClassId)
 
     suspend fun buildActivityAndDetailFromQrCode(
         client: ChaoxingHttpClient,
         qrResult: ChaoxingQrCodeParseResult,
+        cachedCourseIdByClassId: Map<Int, Long> = emptyMap(),
     ): Pair<ChaoxingSignActivity, ChaoxingSignDetailMetadata> =
-        buildActivityAndDetailFromQrCode(ChaoxingEndpoints.PRODUCTION, client, qrResult)
+        buildActivityAndDetailFromQrCode(ChaoxingEndpoints.PRODUCTION, client, qrResult, cachedCourseIdByClassId)
 
     internal suspend fun buildActivityFromQrCode(
         endpoints: ChaoxingEndpoints,
         client: ChaoxingHttpClient,
         qrResult: ChaoxingQrCodeParseResult,
+        cachedCourseIdByClassId: Map<Int, Long> = emptyMap(),
     ): ChaoxingSignActivity =
-        buildActivityAndDetailFromQrCode(endpoints, client, qrResult).first
+        buildActivityAndDetailFromQrCode(endpoints, client, qrResult, cachedCourseIdByClassId).first
 
     internal suspend fun buildActivityAndDetailFromQrCode(
         endpoints: ChaoxingEndpoints,
         client: ChaoxingHttpClient,
         qrResult: ChaoxingQrCodeParseResult,
+        cachedCourseIdByClassId: Map<Int, Long> = emptyMap(),
     ): Pair<ChaoxingSignActivity, ChaoxingSignDetailMetadata> {
         val aid = qrResult.aid
             ?: throw ChaoxingError.QrCodeParseFailed("二维码中未包含签到活动 ID")
-        val detail = fetchSignDetail(endpoints, client, activeId = aid)
+        val detail = fetchSignDetail(
+            endpoints = endpoints,
+            client = client,
+            activeId = aid,
+            cachedCourseIdByClassId = cachedCourseIdByClassId,
+        )
         val activity = ChaoxingSignActivity(
             id = aid,
             startTimeMs = null,

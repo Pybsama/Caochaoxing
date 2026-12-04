@@ -496,8 +496,17 @@ object ChaoxingCourseStudyService {
         classId: Int,
         chapterId: String,
         cpi: Long,
+        skipPassedMediaMetadata: Boolean = false,
     ): ChaoxingChapterContent =
-        fetchChapterContent(ChaoxingEndpoints.PRODUCTION, client, courseId, classId, chapterId, cpi)
+        fetchChapterContent(
+            endpoints = ChaoxingEndpoints.PRODUCTION,
+            client = client,
+            courseId = courseId,
+            classId = classId,
+            chapterId = chapterId,
+            cpi = cpi,
+            skipPassedMediaMetadata = skipPassedMediaMetadata,
+        )
 
     internal suspend fun fetchChapterContent(
         endpoints: ChaoxingEndpoints,
@@ -506,6 +515,7 @@ object ChaoxingCourseStudyService {
         classId: Int,
         chapterId: String,
         cpi: Long,
+        skipPassedMediaMetadata: Boolean = false,
     ): ChaoxingChapterContent = coroutineScope {
         val resolvedCpi = if (cpi > 0L) {
             cpi
@@ -564,6 +574,9 @@ object ChaoxingCourseStudyService {
         val enrichedVideosDeferred = async {
             uniqueVideos.mapIndexed { idx, (task, fid) ->
                 async {
+                    if (skipPassedMediaMetadata && task.isPassed) {
+                        return@async idx to task
+                    }
                     val status = runCatchingNonCancellation {
                         fetchVideoAssetStatus(endpoints, client, task.objectId, fid)
                     }
@@ -587,6 +600,9 @@ object ChaoxingCourseStudyService {
         val enrichedLivesDeferred = async {
             uniqueLives.mapIndexed { idx, live ->
                 async {
+                    if (skipPassedMediaMetadata && live.isPassed) {
+                        return@async idx to live
+                    }
                     val info = runCatchingNonCancellation {
                         fetchLiveInfo(endpoints, client, live)
                     }
@@ -687,8 +703,12 @@ object ChaoxingCourseStudyService {
                 val attDuration = item.intOrStringIntOrNull("attDuration") ?: 0
                 val attDurationEnc = item.stringOnlyOrNull("attDurationEnc").orEmpty()
                 val videoFaceCaptureEnc = item.stringOnlyOrNull("videoFaceCaptureEnc").orEmpty()
-                val begins = item.intOrStringIntOrNull("begins") ?: 0
-                val ends = item.intOrStringIntOrNull("ends") ?: 0
+                val begins = item.intOrStringIntOrNull("begins")
+                    ?: property?.intOrStringIntOrNull("begins")
+                    ?: 0
+                val ends = item.intOrStringIntOrNull("ends")
+                    ?: property?.intOrStringIntOrNull("ends")
+                    ?: 0
                 val rt = item.doubleOrStringDoubleOrNull("rt")
                     ?: property?.doubleOrStringDoubleOrNull("rt")
                     ?: 0.9
@@ -890,13 +910,19 @@ object ChaoxingCourseStudyService {
         val json = parseJsonObjectOrNull(response.body)
         if (json != null) {
             json.flexibleBooleanOrNull("status")?.let { return it }
+            json.intOrStringIntOrNull("result")?.let { return it == 1 }
             val msg = json.stringOnlyOrNull("msg").orEmpty()
             if (msg.contains("ok", ignoreCase = true) || msg.contains("成功") || msg.contains("已完成")) {
                 return true
             }
         }
-        val body = response.bodyAsString()
-        return body.contains("\"status\":true") || body.contains("ok")
+        val body = response.bodyAsString().trim()
+        return body.equals("ok", ignoreCase = true) ||
+            body.equals("success", ignoreCase = true) ||
+            body.contains("\"status\":true") ||
+            body.contains("\"status\": true") ||
+            body.contains("\"msg\":\"ok\"", ignoreCase = true) ||
+            body.contains("\"msg\": \"ok\"", ignoreCase = true)
     }
 
     // MARK: - External Live Replay (`zhibo.chaoxing.com`)
@@ -1349,43 +1375,50 @@ object ChaoxingCourseStudyService {
             "Content-Type" to "application/json",
         )
 
-        var response = client.get(url, headers)
-        var bodyText = response.bodyAsString()
+        return client.withConcurrentRefreshRetry { retryCtx ->
+            var response = client.get(url, headers)
+            var bodyText = response.bodyAsString()
+            var parsedJson = if (response.isSuccessful) parseJsonObjectOrNull(response.body) else null
 
-        if (response.statusCode == 401 || response.statusCode == 302 || response.statusCode == 202 ||
-            isLoginPage(response) ||
-            (response.isSuccessful && !bodyText.contains("isPassed"))
-        ) {
-            ChaoxingAuthService.reLogin(endpoints, client)
-            response = client.get(url, headers)
-            bodyText = response.bodyAsString()
-        }
+            // Retry once after reLogin ONLY on real auth expiry (401/302/202, login page, or non-JSON body).
+            // Never trigger a reLogin storm on valid JSON API responses that lack `isPassed`.
+            if (response.statusCode == 401 || response.statusCode == 302 || response.statusCode == 202 ||
+                isLoginPage(response) ||
+                (response.isSuccessful && parsedJson == null)
+            ) {
+                retryCtx.didReLogin = true
+                ChaoxingAuthService.reLoginIfStale(endpoints, client, retryCtx.observedGeneration)
+                response = client.get(url, headers)
+                bodyText = response.bodyAsString()
+                parsedJson = if (response.isSuccessful) parseJsonObjectOrNull(response.body) else null
+            }
 
-        if (response.statusCode == 403) {
-            val restSec = REST_TIME_REGEX.find(bodyText)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            if (restSec != null) {
-                val minutes = max(1, ceil(restSec / 60.0).toInt())
+            if (response.statusCode == 403) {
+                val restSec = REST_TIME_REGEX.find(bodyText)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                if (restSec != null) {
+                    val minutes = max(1, ceil(restSec / 60.0).toInt())
+                    throw ChaoxingError.NetworkError(
+                        statusCode = 403,
+                        message = "本次学习时长已达上限，请休息 $minutes 分钟后继续 [restTime:$restSec]",
+                    )
+                }
+                throw ChaoxingError.NetworkError(statusCode = 403, message = "视频日志被拒绝 (403): $bodyText")
+            }
+            if (!response.isSuccessful) {
                 throw ChaoxingError.NetworkError(
-                    statusCode = 403,
-                    message = "本次学习时长已达上限，请休息 $minutes 分钟后继续 [restTime:$restSec]",
+                    statusCode = response.statusCode,
+                    message = "视频进度上报失败 (${response.statusCode})",
                 )
             }
-            throw ChaoxingError.NetworkError(statusCode = 403, message = "视频日志被拒绝 (403): $bodyText")
-        }
-        if (!response.isSuccessful) {
-            throw ChaoxingError.NetworkError(
-                statusCode = response.statusCode,
-                message = "视频进度上报失败 (${response.statusCode})",
+
+            val json = parsedJson
+                ?: throw ChaoxingError.ParseFailed("视频日志响应解析失败: ${bodyText.take(120)}")
+            ChaoxingVideoLogResponse(
+                isPassed = json.flexibleBooleanOrNull("isPassed") ?: false,
+                videoTimeLimit = json.flexibleBooleanOrNull("videoTimeLimit") ?: false,
+                hasJobLimit = json.flexibleBooleanOrNull("hasJobLimit") ?: false,
             )
         }
-
-        val json = parseJsonObjectOrNull(response.body)
-            ?: throw ChaoxingError.ParseFailed("视频日志响应解析失败: ${bodyText.take(120)}")
-        return ChaoxingVideoLogResponse(
-            isPassed = json.flexibleBooleanOrNull("isPassed") ?: false,
-            videoTimeLimit = json.flexibleBooleanOrNull("videoTimeLimit") ?: false,
-            hasJobLimit = json.flexibleBooleanOrNull("hasJobLimit") ?: false,
-        )
     }
 
     // MARK: - Helpers
@@ -1403,17 +1436,18 @@ object ChaoxingCourseStudyService {
         url: String,
         headers: Map<String, String> = emptyMap(),
         reauthOnForbidden: Boolean = false,
-    ): HttpResult {
+    ): HttpResult = client.withConcurrentRefreshRetry { retryCtx ->
         var response = client.get(url, headers)
         val shouldReauth = response.statusCode == 401 ||
             response.statusCode == 302 ||
             (reauthOnForbidden && response.statusCode == 403) ||
             isLoginPage(response)
         if (shouldReauth) {
-            ChaoxingAuthService.reLogin(endpoints, client)
+            retryCtx.didReLogin = true
+            ChaoxingAuthService.reLoginIfStale(endpoints, client, retryCtx.observedGeneration)
             response = client.get(url, headers)
         }
-        return response
+        response
     }
 
     private suspend fun getHtmlWithReauth(
@@ -1484,8 +1518,12 @@ object ChaoxingCourseStudyService {
     }
 
     private fun formatRt(value: Double): String {
+        if (!value.isFinite()) return "0.9"
         if (abs(value - 0.9) < 0.0001) return "0.9"
-        return String.format(Locale.US, "%.2g", value)
+        val formatted = String.format(Locale.US, "%.6f", value)
+            .trimEnd('0')
+            .trimEnd('.')
+        return if (formatted.isEmpty() || formatted == "-0") "0" else formatted
     }
 
     private fun JsonObject.flexibleBooleanOrNull(key: String): Boolean? {

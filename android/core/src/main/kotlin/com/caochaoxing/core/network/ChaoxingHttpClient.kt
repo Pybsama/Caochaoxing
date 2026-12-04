@@ -12,6 +12,8 @@ import com.caochaoxing.core.model.ChaoxingError
 import com.caochaoxing.core.model.ChaoxingModelDefaults
 import com.caochaoxing.core.model.ChaoxingStoredCookie
 import com.caochaoxing.core.model.ChaoxingUserProfile
+import com.caochaoxing.core.util.ChaoxingDiagnostics
+import com.caochaoxing.core.util.DiagnosticLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -26,8 +28,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -135,6 +139,7 @@ class ChaoxingHttpClient private constructor(
     private var _storageCloudToken: String? = null
     private var cookies: List<ChaoxingStoredCookie>
     private var generation: Long = 0L
+    private var sessionEpoch: Long = 0L
     private var isInvalidated: Boolean = false
     private var refreshState: RefreshState? = null
 
@@ -172,6 +177,7 @@ class ChaoxingHttpClient private constructor(
         val (cancelledRefresh, callsToCancel) = synchronized(lock) {
             isInvalidated = true
             generation += 1L
+            sessionEpoch += 1L
             _storageCloudToken = null
             cookies = emptyList()
             _session = _session.copy(cookies = emptyList())
@@ -203,6 +209,7 @@ class ChaoxingHttpClient private constructor(
                 cookies != normalizedCookies
             ) {
                 generation += 1L
+                sessionEpoch += 1L
                 _storageCloudToken = null
                 invalidated = refreshState
                 refreshState = null
@@ -226,6 +233,7 @@ class ChaoxingHttpClient private constructor(
             if (_session.configuredFid != fid) {
                 _storageCloudToken = null
                 generation += 1L
+                sessionEpoch += 1L
                 invalidated = refreshState
                 refreshState = null
             }
@@ -258,6 +266,7 @@ class ChaoxingHttpClient private constructor(
     fun replaceCookies(newCookies: List<ChaoxingStoredCookie>) {
         val cancelled = synchronized(lock) {
             generation += 1L
+            sessionEpoch += 1L
             _storageCloudToken = null
             val merged = ChaoxingCookiePolicy.merging(
                 existing = emptyList(),
@@ -293,6 +302,53 @@ class ChaoxingHttpClient private constructor(
         synchronized(lock) {
             AuthenticationContext(session = _session, generation = generation)
         }
+
+    internal fun currentGeneration(): Long = synchronized(lock) { generation }
+
+    internal fun currentSessionEpoch(): Long = synchronized(lock) { sessionEpoch }
+
+    /**
+     * Suspends until any in-flight [reauthenticate] refresh completes, without starting a new one.
+     */
+    internal suspend fun awaitActiveRefreshIfAny() {
+        val activeJob = synchronized(lock) { refreshState?.job } ?: return
+        activeJob.join()
+    }
+
+    internal class RefreshRetryContext internal constructor(
+        internal val observedGeneration: Long,
+    ) {
+        internal var didReLogin: Boolean = false
+    }
+
+    /**
+     * Executes [block] and transparently retries ONCE if a concurrent sibling refresh bumped
+     * [generation] while [sessionEpoch] remained unchanged and [block] did not itself trigger reLogin.
+     */
+    internal suspend fun <T> withConcurrentRefreshRetry(block: suspend (RefreshRetryContext) -> T): T {
+        val startEpoch = currentSessionEpoch()
+        val startGen = currentGeneration()
+        val ctx = RefreshRetryContext(observedGeneration = startGen)
+        return try {
+            block(ctx)
+        } catch (e: ChaoxingError.SessionExpired) {
+            val shouldRetry = !ctx.didReLogin && synchronized(lock) {
+                !isInvalidated && sessionEpoch == startEpoch && generation != startGen
+            }
+            if (!shouldRetry) throw e
+            awaitActiveRefreshIfAny()
+            val stillSameAccount = synchronized(lock) {
+                !isInvalidated && sessionEpoch == startEpoch
+            }
+            if (!stillSameAccount) throw e
+            ChaoxingDiagnostics.record(
+                category = "AUTH",
+                message = "并发会话刷新已完成，透明重试在途请求",
+                level = DiagnosticLevel.INFO,
+            )
+            block(RefreshRetryContext(observedGeneration = currentGeneration()))
+        }
+    }
 
     internal fun activeRefreshWaiterCountForTesting(): Int =
         synchronized(lock) {
@@ -374,12 +430,21 @@ class ChaoxingHttpClient private constructor(
                 _storageCloudToken = null
                 val refreshId = nextRefreshId.incrementAndGet()
                 val job = refreshScope.launch(start = CoroutineStart.LAZY) {
+                    ChaoxingDiagnostics.record("AUTH", "开始自动重新登录 (${_session.phoneNumber})")
                     val outcome = try {
                         currentCoroutineContext().ensureActive()
                         val refreshed = operation()
                         currentCoroutineContext().ensureActive()
+                        ChaoxingDiagnostics.record("AUTH", "自动重新登录成功 (${_session.phoneNumber})")
                         Result.success(refreshed)
                     } catch (t: Throwable) {
+                        if (t !is CancellationException) {
+                            ChaoxingDiagnostics.record(
+                                "AUTH",
+                                "自动重新登录失败 (${_session.phoneNumber}): ${t.message ?: t.javaClass.simpleName}",
+                                DiagnosticLevel.ERROR,
+                            )
+                        }
                         Result.failure(t)
                     }
                     finishRefresh(refreshId, outcome)
@@ -504,6 +569,7 @@ class ChaoxingHttpClient private constructor(
 
         var currentRequest = firstRequest
         var redirectCount = 0
+        val startedAtMs = System.currentTimeMillis()
 
         while (true) {
             currentCoroutineContext().ensureActive()
@@ -562,6 +628,14 @@ class ChaoxingHttpClient private constructor(
                 statusCode = statusCode,
                 expectedGeneration = requestGeneration,
             )
+            val elapsedMs = System.currentTimeMillis() - startedAtMs
+            if (statusCode >= 400 || statusCode == 302 || elapsedMs >= SLOW_REQUEST_WARN_MS) {
+                ChaoxingDiagnostics.record(
+                    category = "HTTP",
+                    message = "$method ${responseUrl.host}${responseUrl.encodedPath} -> $statusCode (${elapsedMs}ms)",
+                    level = if (statusCode >= 400) DiagnosticLevel.WARN else DiagnosticLevel.INFO,
+                )
+            }
             return HttpResult(
                 statusCode = statusCode,
                 body = rawResponse.body,
@@ -610,6 +684,11 @@ class ChaoxingHttpClient private constructor(
                                 CancellationException(e.message ?: "HTTP 请求已取消", e),
                             )
                         } else {
+                            ChaoxingDiagnostics.record(
+                                category = "HTTP",
+                                message = "${request.method} ${request.url.host}${request.url.encodedPath} 失败: ${e.message ?: e.javaClass.simpleName}",
+                                level = DiagnosticLevel.ERROR,
+                            )
                             continuation.resumeWithException(
                                 ChaoxingError.NetworkError(
                                     statusCode = null,
@@ -892,6 +971,7 @@ class ChaoxingHttpClient private constructor(
 
     companion object {
         private const val MAX_REDIRECTS = 10
+        private const val SLOW_REQUEST_WARN_MS = 2_500L
         private const val LOGIN_HOST = "passport2.chaoxing.com"
         private const val LOGIN_PATH = "/fanyalogin"
         private const val FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
@@ -902,8 +982,14 @@ class ChaoxingHttpClient private constructor(
             '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
         )
 
-        fun defaultOkHttpClient(): OkHttpClient =
-            OkHttpClient.Builder()
+        fun defaultOkHttpClient(): OkHttpClient {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 24
+            }
+            return OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)
@@ -912,6 +998,7 @@ class ChaoxingHttpClient private constructor(
                 .followSslRedirects(false)
                 .cookieJar(CookieJar.NO_COOKIES)
                 .build()
+        }
 
         internal fun createForLoopbackTesting(
             session: ChaoxingAccountSession,

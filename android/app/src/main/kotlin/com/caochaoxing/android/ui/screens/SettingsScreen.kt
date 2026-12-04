@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.Place
@@ -63,14 +64,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.caochaoxing.android.BuildConfig
 import com.caochaoxing.android.state.AndroidAppState
+import com.caochaoxing.core.util.ChaoxingDiagnostics
 import com.caochaoxing.android.ui.components.CxBadge
 import com.caochaoxing.android.ui.components.CxHairlineDivider
 import com.caochaoxing.android.ui.components.CxIconTile
@@ -109,6 +114,7 @@ fun SettingsScreen(
 ) {
     val uiState by appState.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val appScope = rememberAppPersistenceScope()
 
     var manualFidText by rememberSaveable { mutableStateOf("") }
@@ -830,6 +836,67 @@ fun SettingsScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("保存并启用该方案")
+                        }
+                    }
+                }
+            }
+
+            item(key = "settings_diagnostics_header") {
+                CxSectionHeader(
+                    title = "故障诊断与脱敏日志",
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+
+            item(key = "settings_diagnostics_card") {
+                CxSurfaceCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    showBorder = false,
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val eventCount = ChaoxingDiagnostics.snapshot().size
+                        Text(
+                            text = "自动记录最近 $eventCount 条异常请求、重登与签到结果，已自动打码手机号、密码与 Cookie，遇到报错可一键复制用于排查。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CxPalette.inkSecondary,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CxPrimaryButton(
+                                onClick = {
+                                    val report = ChaoxingDiagnostics.exportReport(
+                                        platform = "Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})",
+                                        appVersion = BuildConfig.VERSION_NAME,
+                                        extraSummary = mapOf(
+                                            "Accounts" to uiState.accounts.size.toString(),
+                                            "Courses" to uiState.courses.size.toString(),
+                                            "ClientPreset" to uiState.selectedClientPreset.rawValue,
+                                        ),
+                                    )
+                                    clipboard.setText(AnnotatedString(report))
+                                    appState.setStatusMessage("已复制脱敏诊断日志到剪贴板")
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("复制诊断日志")
+                            }
+
+                            CxSecondaryButton(
+                                onClick = {
+                                    ChaoxingDiagnostics.clear()
+                                    appState.setStatusMessage("已清空诊断日志")
+                                },
+                            ) {
+                                Text("清空")
+                            }
                         }
                     }
                 }

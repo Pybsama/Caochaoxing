@@ -109,6 +109,8 @@ import com.caochaoxing.android.ui.theme.CxTypography
 import com.caochaoxing.core.model.ChaoxingSignActivity
 import com.caochaoxing.core.store.ChaoxingSnapshotJson
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.Base64
 
@@ -234,8 +236,14 @@ fun CaochaoxingMainRoot(
     LaunchedEffect(uiState.activePhoneNumber, resolvedCourseStudyController) {
         resolvedCourseStudyController.onAccountChanged(uiState.activePhoneNumber)
     }
-    val studyUiState by resolvedCourseStudyController.uiState.collectAsStateWithLifecycle()
-    KeepScreenOnWhileWatching(isWatching = studyUiState.isWatching)
+    // Subscribe ONLY to `isWatching` (not the entire 1Hz study progress StateFlow) so the root
+    // composable tree never recomposes every second during video playback.
+    val isWatchingCourse by remember(resolvedCourseStudyController) {
+        resolvedCourseStudyController.uiState
+            .map { it.isWatching }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    KeepScreenOnWhileWatching(isWatching = isWatchingCourse)
 
     var showRecoveryConfirmation by remember { mutableStateOf(false) }
     var isOnMainRoute by remember { mutableStateOf(true) }

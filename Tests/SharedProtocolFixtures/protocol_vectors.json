@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "description": "Shared cross-platform Golden Protocol Fixtures validated identically by ChaoxingCore (Swift) and android/core (Kotlin).",
+  "encVectors": [
+    {
+      "clazzId": 200001,
+      "userId": "1000001",
+      "jobId": "job-demo-001",
+      "objectId": "0123456789abcdef0123456789abcdef",
+      "playingTimeMs": 13000,
+      "durationMs": 571000,
+      "clipTime": "0_571",
+      "expectedMd5": "32eda22ad175618495f92e4b35cc6320"
+    },
+    {
+      "clazzId": 200001,
+      "userId": "1000001",
+      "jobId": "job-demo-001",
+      "objectId": "0123456789abcdef0123456789abcdef",
+      "playingTimeMs": 0,
+      "durationMs": 571000,
+      "clipTime": "0_571",
+      "expectedMd5": "e62813166084e621739d268180008003"
+    }
+  ],
+  "documentCompletionBodies": [
+    {
+      "label": "token_expired must NOT match substring ok",
+      "body": "{\"status\":\"token_expired\",\"msg\":\"retry\"}",
+      "expectCompleted": false
+    },
+    {
+      "label": "cookie_invalid must NOT match substring ok",
+      "body": "{\"error\":\"cookie_invalid\"}",
+      "expectCompleted": false
+    },
+    {
+      "label": "status false with token must NOT succeed",
+      "body": "{\"status\":false,\"token\":\"abc\"}",
+      "expectCompleted": false
+    },
+    {
+      "label": "numeric result 1 succeeds",
+      "body": "{\"result\":1,\"msg\":\"done\"}",
+      "expectCompleted": true
+    },
+    {
+      "label": "boolean status true succeeds",
+      "body": "{\"status\":true}",
+      "expectCompleted": true
+    },
+    {
+      "label": "plain success body succeeds",
+      "body": "success",
+      "expectCompleted": true
+    },
+    {
+      "label": "plain ok body succeeds",
+      "body": "OK",
+      "expectCompleted": true
+    }
+  ],
+  "propertyClipHtml": "<script>mArg = {\"defaults\":{\"fid\":\"100\",\"userid\":\"1000001\",\"reportTimeInterval\":60,\"cpi\":900001,\"reportUrl\":\"https://mooc1-2.chaoxing.com/mooc-ans/multimedia/log/a/900001\"},\"attachments\":[{\"jobid\":\"job-prop-clip\",\"type\":\"video\",\"isPassed\":false,\"otherInfo\":\"nodeId_800101-cpi_900001\",\"rt\":0.00001,\"property\":{\"name\":\"PropertyClip.mp4\",\"doublespeed\":1,\"objectid\":\"fedcba9876543210fedcba9876543210\",\"begins\":30,\"ends\":180}}]};</script>",
+  "expectedPropertyClip": {
+    "jobid": "job-prop-clip",
+    "begins": 30,
+    "ends": 180,
+    "rt": 0.00001
+  },
+  "locationFormatting": {
+    "latitude": 39.9042118,
+    "longitude": 116.4073949,
+    "expectedLat": "39.904212",
+    "expectedLon": "116.407395"
+  },
+  "diagnosticsRedaction": {
+    "rawInput": "phone=13812345678 alt=+86 139-8765-4321 password=SuperSecretPwd123 Cookie: UID=9988; vc3=secretVc3Value; _d=secretD enc=abcdef1234567890 validate=val_secret_xyz dtoken=dtok_secret_999 token=tok_secret_888 signCode=code_secret_777",
+    "forbiddenSubstrings": [
+      "13812345678",
+      "139-8765-4321",
+      "SuperSecretPwd123",
+      "secretVc3Value",
+      "secretD",
+      "abcdef1234567890",
+      "val_secret_xyz",
+      "dtok_secret_999",
+      "tok_secret_888",
+      "code_secret_777"
+    ]
+  },
+  "passwordPolicy": {
+    "accepted": [
+      "123456",
+      "Short7!",
+      "StandardPass12",
+      "VeryLong!Password#2026$12345678"
+    ],
+    "rejected": [
+      ""
+    ],
+    "maxLength": 128
+  }
+}

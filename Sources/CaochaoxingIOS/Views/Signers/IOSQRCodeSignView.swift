@@ -461,7 +461,11 @@ struct IOSStandaloneQRCodeSignView: View {
         let token = appState.sessionToken
         do {
             try await resolution.resolve(raw) { payload in
-                try await ChaoxingActivityService.buildActivityAndDetailFromQRCode(client: client, qrResult: payload)
+                try await ChaoxingActivityService.buildActivityAndDetailFromQRCode(
+                    client: client,
+                    qrResult: payload,
+                    cachedCourseIdByClassId: appState.courseIdByClassIdMap()
+                )
             }
             try appState.checkSession(token)
             if resolvedDetail?.isPositionRequired == true { includeLocation = true }
@@ -516,7 +520,7 @@ struct IOSStandaloneQRCodeSignView: View {
             results = collected
             let counts = ChaoxingSignCounts(dispositions: collected.map(\.disposition))
             appState.statusMessage = counts.summary
-            let failedSummary = collected.filter { $0.disposition == .failedOrUnconfirmed }.map { item in
+            let failedSummary = collected.filter { $0.disposition == .failed }.map { item in
                 let label = (!item.accountName.isEmpty && item.accountName != item.phoneNumber)
                     ? item.accountName
                     : (item.phoneNumber.count >= 4 ? "尾号\(item.phoneNumber.suffix(4))" : "账号")

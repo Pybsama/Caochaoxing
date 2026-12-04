@@ -17,7 +17,8 @@ public enum ChaoxingAuthService {
         isEncryptedPassword: Bool = false,
         userAgent: String = ChaoxingClientPreset.default.userAgent,
         existingDeviceCode: String? = nil,
-        isPrimary: Bool = false
+        isPrimary: Bool = false,
+        configuration: URLSessionConfiguration = .ephemeral
     ) async throws -> ChaoxingAccountSession {
         let trimmedPhone = phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPhone.isEmpty else {
@@ -27,8 +28,8 @@ public enum ChaoxingAuthService {
             guard !password.isEmpty else {
                 throw ChaoxingError.invalidInput("密码不能为空")
             }
-            guard (8...16).contains(password.count) else {
-                throw ChaoxingError.invalidInput("密码位数应在 8-16 位之间")
+            guard password.count <= 128 else {
+                throw ChaoxingError.invalidInput("密码长度不能超过 128 位")
             }
         }
 
@@ -42,7 +43,7 @@ public enum ChaoxingAuthService {
             deviceCode: deviceCode,
             isPrimary: isPrimary
         )
-        let client = ChaoxingHTTPClient(session: tempSession, userAgent: userAgent)
+        let client = ChaoxingHTTPClient(session: tempSession, userAgent: userAgent, configuration: configuration)
         try await performLogin(client: client, phoneNumber: trimmedPhone, encryptedPassword: tempSession.encryptedPassword)
 
         let profile = try await fetchUserProfile(client: client)
@@ -51,6 +52,14 @@ public enum ChaoxingAuthService {
 
     public static func reLogin(client: ChaoxingHTTPClient) async throws -> ChaoxingAccountSession {
         try await client.reauthenticate { try await performReLogin(client: client) }
+    }
+
+    static func reLoginIfStale(client: ChaoxingHTTPClient, observedGeneration: UInt64) async throws -> ChaoxingAccountSession {
+        if client.currentGeneration() != observedGeneration {
+            await client.awaitActiveRefreshIfAny()
+            return client.session
+        }
+        return try await reLogin(client: client)
     }
 
     private static func performReLogin(client: ChaoxingHTTPClient) async throws -> ChaoxingAccountSession {

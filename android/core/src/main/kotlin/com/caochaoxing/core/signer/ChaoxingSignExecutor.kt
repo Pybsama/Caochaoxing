@@ -20,6 +20,8 @@ import com.caochaoxing.core.service.numberIntOrNull
 import com.caochaoxing.core.service.parseJsonObjectOrNull
 import com.caochaoxing.core.service.strictBooleanOrNull
 import com.caochaoxing.core.service.stringOnlyOrNull
+import com.caochaoxing.core.util.ChaoxingDiagnostics
+import com.caochaoxing.core.util.DiagnosticLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -85,7 +87,7 @@ object ChaoxingSignExecutor {
         endpoints: ChaoxingEndpoints,
         client: ChaoxingHttpClient,
         activity: ChaoxingSignActivity,
-    ): ChaoxingSignActivityStatus {
+    ): ChaoxingSignActivityStatus = client.withConcurrentRefreshRetry { retryCtx ->
         val url = preSignUrl(endpoints, client, activity)
         var response = client.postForm(url, listOf("ext" to activity.extContent))
         if (
@@ -94,7 +96,8 @@ object ChaoxingSignExecutor {
             response.statusCode == 302 ||
             isLoginPage(response)
         ) {
-            ChaoxingAuthService.reLogin(endpoints, client)
+            retryCtx.didReLogin = true
+            ChaoxingAuthService.reLoginIfStale(endpoints, client, retryCtx.observedGeneration)
             response = client.postForm(url, listOf("ext" to activity.extContent))
             if (
                 response.statusCode == 403 ||
@@ -116,13 +119,13 @@ object ChaoxingSignExecutor {
 
         currentCoroutineContext().ensureActive()
         if (body.contains("下次早点哦")) {
-            return ChaoxingSignActivityStatus.EXPIRED
+            return@withConcurrentRefreshRetry ChaoxingSignActivityStatus.EXPIRED
         }
 
         val status = attendanceStatus(body)
         if (status != null) {
             if (status in SIGNED_STATUSES) {
-                return ChaoxingSignActivityStatus.ALREADY_SIGNED
+                return@withConcurrentRefreshRetry ChaoxingSignActivityStatus.ALREADY_SIGNED
             }
         } else if (!PRE_SIGN_ACTIVITY_MARKER_REGEX.containsMatchIn(body)) {
             // Accept an actual Chaoxing sign page (including QR "扫一扫"), never an arbitrary/maintenance document.
@@ -137,7 +140,7 @@ object ChaoxingSignExecutor {
             // Best-effort telemetry matching Swift `try? await postAnalysis(...)`.
         }
         currentCoroutineContext().ensureActive()
-        return ChaoxingSignActivityStatus.READY_TO_SIGN
+        ChaoxingSignActivityStatus.READY_TO_SIGN
     }
 
     private fun isLoginPage(response: HttpResult): Boolean {
@@ -195,7 +198,7 @@ object ChaoxingSignExecutor {
         client: ChaoxingHttpClient,
         activeId: Long,
         signCode: String,
-    ): Boolean {
+    ): Boolean = client.withConcurrentRefreshRetry { retryCtx ->
         val url = ChaoxingHttpClient.encodeChaoxingUrl(
             endpoints.checkSignCodeBase,
             listOf(
@@ -203,12 +206,27 @@ object ChaoxingSignExecutor {
                 "signCode" to signCode,
             ),
         )
-        val response = client.get(url)
-        val json = if (response.isSuccessful) parseJsonObjectOrNull(response.body) else null
+        var response = client.get(url)
+        var json = if (response.isSuccessful) parseJsonObjectOrNull(response.body) else null
+        if (response.statusCode in setOf(401, 403, 302) || (response.isSuccessful && json == null) || isLoginPage(response)) {
+            retryCtx.didReLogin = true
+            val refreshed = try {
+                ChaoxingAuthService.reLoginIfStale(endpoints, client, retryCtx.observedGeneration)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (refreshed) {
+                response = client.get(url)
+                json = if (response.isSuccessful) parseJsonObjectOrNull(response.body) else null
+            }
+        }
         if (json == null) {
             throw ChaoxingError.ParseFailed("校验签到码响应失败")
         }
-        return json.numberIntOrNull("result") == 1
+        json.numberIntOrNull("result") == 1
     }
 
     suspend fun isQrCodeExpired(
@@ -333,8 +351,8 @@ object ChaoxingSignExecutor {
             "courseId" to activity.courseId.toString(),
             "uid" to client.session.puid.toString(),
             "clientip" to "",
-            "latitude" to location.randomizedLatitude.toString(),
-            "longitude" to location.randomizedLongitude.toString(),
+            "latitude" to String.format(Locale.US, "%.6f", location.randomizedLatitude),
+            "longitude" to String.format(Locale.US, "%.6f", location.randomizedLongitude),
             "fid" to client.session.configuredFid.toString(),
             "appType" to "15",
             "ifTiJiao" to "1",
@@ -519,19 +537,26 @@ object ChaoxingSignExecutor {
         queryItems: List<Pair<String, String>>,
     ): ChaoxingSignOutcome {
         val referer = preSignUrl(endpoints, client, activity)
-        val response = client.postForm(
-            url = endpoints.stuSignBase,
-            items = queryItems,
-            headers = mapOf(
-                "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8",
-                "Referer" to referer,
-                "X-Requested-With" to "XMLHttpRequest",
-            ),
-        )
+        val response = client.withConcurrentRefreshRetry {
+            client.postForm(
+                url = endpoints.stuSignBase,
+                items = queryItems,
+                headers = mapOf(
+                    "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8",
+                    "Referer" to referer,
+                    "X-Requested-With" to "XMLHttpRequest",
+                ),
+            )
+        }
         if (!response.isSuccessful) {
             throw ChaoxingError.NetworkError(statusCode = response.statusCode, message = "签到请求失败")
         }
         val result = response.bodyAsString().trim { it.isWhitespace() }
+        ChaoxingDiagnostics.record(
+            category = "SIGN",
+            message = "aid=${activity.id} type=${activity.signType.rawValue} resp=${result.take(80)}",
+            level = if (result == "success" || result == "您已签到过了") DiagnosticLevel.INFO else DiagnosticLevel.WARN,
+        )
 
         if (result == "success") {
             return ChaoxingSignOutcome(success = true, message = "签到成功")

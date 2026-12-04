@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Pybsama.
 
 import Foundation
+import CryptoKit
 import Darwin
 
 public struct ChaoxingSignHistoryEntry: Codable, Sendable, Hashable, Identifiable {
@@ -149,6 +150,12 @@ public struct ChaoxingAppStateSnapshot: Codable, Sendable {
         return try encoder.encode(copy)
     }
 
+    public func encodedCompactStorageData() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(self)
+    }
+
     public static func decodedBackupData(_ data: Data) throws -> ChaoxingAppStateSnapshot {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -158,6 +165,7 @@ public struct ChaoxingAppStateSnapshot: Codable, Sendable {
 
 public actor ChaoxingPersistenceStore {
     private let fileURL: URL
+    private var lastVerifiedDigest: SHA256.Digest?
 
     public init(directoryName: String = "Caochaoxing") {
         let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -175,14 +183,23 @@ public actor ChaoxingPersistenceStore {
         let data: Data
         do { data = try Data(contentsOf: fileURL) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            lastVerifiedDigest = nil
             return ChaoxingAppStateSnapshot()
         }
-        return try ChaoxingAppStateSnapshot.decodedBackupData(data)
+        let decoded = try ChaoxingAppStateSnapshot.decodedBackupData(data)
+        lastVerifiedDigest = SHA256.hash(data: data)
+        return decoded
     }
 
     public func save(_ snapshot: ChaoxingAppStateSnapshot) throws {
         // Do not turn a failed load into silent destruction of the original state.
-        if FileManager.default.fileExists(atPath: fileURL.path) { _ = try load() }
+        // Fast-path SHA-256 check avoids re-parsing JSON when on-disk bytes match our last verified state.
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            let existing = try Data(contentsOf: fileURL)
+            if lastVerifiedDigest == nil || SHA256.hash(data: existing) != lastVerifiedDigest {
+                _ = try ChaoxingAppStateSnapshot.decodedBackupData(existing)
+            }
+        }
         try write(snapshot)
     }
 
@@ -200,7 +217,7 @@ public actor ChaoxingPersistenceStore {
     private func write(_ snapshot: ChaoxingAppStateSnapshot) throws {
         let dir = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let data = try snapshot.encodedBackupData(includeAccounts: true)
+        let data = try snapshot.encodedCompactStorageData()
         // Create an owner-only staging file before writing any credential bytes.
         // A same-directory rename commits atomically without a world-readable window.
         let staging = dir.appendingPathComponent(".state-\(UUID().uuidString).tmp")
@@ -215,7 +232,6 @@ public actor ChaoxingPersistenceStore {
         let handle = try FileHandle(forWritingTo: staging)
         do {
             try handle.write(contentsOf: data)
-            try handle.synchronize()
             try handle.close()
         } catch {
             try? handle.close()
@@ -224,5 +240,6 @@ public actor ChaoxingPersistenceStore {
         guard rename(staging.path, fileURL.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        lastVerifiedDigest = SHA256.hash(data: data)
     }
 }
